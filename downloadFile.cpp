@@ -1632,10 +1632,47 @@ struct DirectPartState
     DirectPartDesc parts[DIRECT_PART_MAX_PARTS];
 
     unsigned long long liveBytesTotal;
+    volatile int activeWorkerLimit;
+    volatile int burstReconnects;
+    unsigned long long lastBurstResetBytes;
+    DWORD lastReconnectTick;
+    bool autoTune;
     volatile bool abortFlag;
     volatile bool canceledFlag;
     volatile bool pausedFlag;
 };
+
+static bool IsConsoleOnWifi()
+{
+    return ((XNetGetEthernetLinkStatus() & XNET_ETHERNET_LINK_WIRELESS) != 0);
+}
+
+// Returns 0 for auto, or 1..DIRECT_PART_MAX_WORKERS if explicitly configured in game:\settings.txt
+static int ReadDownloadStreamsSetting()
+{
+    FILE *f = fopen("game:\\settings.txt", "r");
+    if (!f) return 0;
+    char line[256];
+    int val = 0;
+    while (fgets(line, sizeof(line), f))
+    {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (_strnicmp(line, "download-streams=", 17) == 0)
+        {
+            const char *v = line + 17;
+            while (*v == ' ' || *v == '\t') ++v;
+            if (_stricmp(v, "auto") == 0) { val = 0; }
+            else
+            {
+                int n = atoi(v);
+                if (n >= 1 && n <= DIRECT_PART_MAX_WORKERS) val = n;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
 
 struct DirectPartWorkerArgs
 {
@@ -1721,6 +1758,9 @@ static DWORD WINAPI DirectPartWorkerProc(LPVOID param)
 
     while (!st->abortFlag)
     {
+        if (workerId >= st->activeWorkerLimit)
+            break;
+
         int myPart = -1;
         EnterCriticalSection(&st->cs);
         for (int i = 0; i < st->numParts; ++i)
@@ -1922,6 +1962,42 @@ static DWORD WINAPI DirectPartWorkerProc(LPVOID param)
 
             if (part->bytesDone < part->expectedLen && !st->abortFlag)
             {
+                bool shouldYield = false;
+                EnterCriticalSection(&st->cs);
+                DWORD nowTick = GetTickCount();
+                // Reset burst counter if >= 25 MB flowed cleanly or >= 60s elapsed since last reconnect
+                if ((st->liveBytesTotal - st->lastBurstResetBytes) >= (25ULL * 1024ULL * 1024ULL) ||
+                    (st->lastReconnectTick != 0 && (nowTick - st->lastReconnectTick) >= 60000U))
+                {
+                    st->burstReconnects = 0;
+                    st->lastBurstResetBytes = st->liveBytesTotal;
+                }
+                st->lastReconnectTick = nowTick;
+                st->burstReconnects++;
+                if (st->autoTune && st->burstReconnects >= 5)
+                {
+                    if (st->activeWorkerLimit > 2)
+                    {
+                        st->activeWorkerLimit = 2;
+                        st->burstReconnects = 0;
+                        st->lastBurstResetBytes = st->liveBytesTotal;
+                        log_printf("Adaptive throttle: sustained drops -> stepping down to 2 streams\n");
+                    }
+                    else if (st->activeWorkerLimit > 1)
+                    {
+                        st->activeWorkerLimit = 1;
+                        st->burstReconnects = 0;
+                        st->lastBurstResetBytes = st->liveBytesTotal;
+                        log_printf("Adaptive throttle: sustained drops -> stepping down to 1 stream\n");
+                    }
+                }
+                if (workerId >= st->activeWorkerLimit)
+                    shouldYield = true;
+                LeaveCriticalSection(&st->cs);
+
+                if (shouldYield)
+                    break;
+
                 if (++consecutiveFails >= 20)
                 {
                     EnterCriticalSection(&st->cs);
@@ -1937,8 +2013,12 @@ static DWORD WINAPI DirectPartWorkerProc(LPVOID param)
 
         fflush(f);
         fclose(f);
+        EnterCriticalSection(&st->cs);
         if (part->bytesDone >= part->expectedLen)
             part->finished = true;
+        else
+            part->claimed = false; // Hand off unfinished part to remaining active worker(s)
+        LeaveCriticalSection(&st->cs);
     }
 
     free(readBuf);
@@ -1955,9 +2035,24 @@ static int RunDirectPartDownload(const char *ip,
                                  unsigned long long totalContentLength,
                                  void printFunction(const char *_format, ...))
 {
+    bool onWifi = IsConsoleOnWifi();
+    int userStreams = ReadDownloadStreamsSetting();
+    int targetWorkers = (userStreams > 0) ? userStreams : (onWifi ? 2 : DIRECT_PART_MAX_WORKERS);
+    if (targetWorkers < 1) targetWorkers = 1;
+    if (targetWorkers > DIRECT_PART_MAX_WORKERS) targetWorkers = DIRECT_PART_MAX_WORKERS;
+
     const unsigned long long MAX_PART_SIZE = MULTI_SPLIT_MAX_FILE_SIZE; // 0xF0000000 (3.75 GiB)
     int minParts = (int)((totalContentLength + MAX_PART_SIZE - 1ULL) / MAX_PART_SIZE);
-    int numParts = (minParts > DIRECT_PART_MAX_WORKERS) ? minParts : DIRECT_PART_MAX_WORKERS;
+    int numParts = (minParts > targetWorkers) ? minParts : targetWorkers;
+    // Preserve existing resume part layout if resuming an interrupted download
+    unsigned long long probeSavedTotal = 0;
+    int probeSavedParts = 0;
+    if (ReadDirectPartsResumeFile(filename, &probeSavedTotal, &probeSavedParts) &&
+        probeSavedTotal == totalContentLength &&
+        probeSavedParts >= minParts && probeSavedParts <= DIRECT_PART_MAX_PARTS)
+    {
+        numParts = probeSavedParts;
+    }
     if (numParts > DIRECT_PART_MAX_PARTS)
         return -1;
 
@@ -1970,6 +2065,8 @@ static int RunDirectPartDownload(const char *ip,
     st.extraHeaders = extraHeaders;
     st.totalLength = totalContentLength;
     st.numParts = numParts;
+    st.activeWorkerLimit = targetWorkers;
+    st.autoTune = (userStreams == 0);
 
     // Partition totalContentLength evenly across numParts (each <= 3.75 GiB)
     unsigned long long basePartLen = totalContentLength / (unsigned long long)numParts;
@@ -2051,19 +2148,21 @@ static int RunDirectPartDownload(const char *ip,
 
     WriteDirectPartsResumeFile(filename, totalContentLength, numParts);
     st.liveBytesTotal = resumeBytes;
+    st.lastBurstResetBytes = resumeBytes;
 
-    int numWorkers = (numParts < DIRECT_PART_MAX_WORKERS) ? numParts : DIRECT_PART_MAX_WORKERS;
+    int numWorkers = (numParts < targetWorkers) ? numParts : targetWorkers;
+    const char *linkLabel = onWifi ? "Wi-Fi" : "Ethernet";
     if (resumeBytes > 0)
     {
         char humanRes[64] = "", humanTot[64] = "";
         FormatBytes(resumeBytes, humanRes, sizeof(humanRes));
         FormatBytes(totalContentLength, humanTot, sizeof(humanTot));
-        printFunction("Resuming direct-to-part download at %s / %s (%d streams, %d parts)\n",
-                      humanRes, humanTot, numWorkers, numParts);
+        printFunction("Resuming direct-to-part download at %s / %s (%d streams, %d parts, %s)\n",
+                      humanRes, humanTot, numWorkers, numParts, linkLabel);
     }
     else
     {
-        printFunction("Direct-to-part fast mode enabled (%d streams, %d parts)\n", numWorkers, numParts);
+        printFunction("Direct-to-part fast mode enabled (%d streams, %d parts, %s)\n", numWorkers, numParts, linkLabel);
     }
     dprintf("If you wish to pause your download, press the Start button\n");
 

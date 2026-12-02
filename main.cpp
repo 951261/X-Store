@@ -274,9 +274,14 @@ static std::string getPathNameIndex(std::string str, const int index)
 	}
 }
 
-#define STAGE_DL_OK_MARKER "game:\\tmp.dl_ok"
-#define STAGE_DL_PART_MARKER "game:\\tmp.dl_part"
-#define STAGE_EXTRACT_OK_MARKER "game:\\tmp.extract_ok"
+static bool g_activeIsPriority = false;
+#define STAGE_DL_OK_MARKER      (g_activeIsPriority ? "game:\\work_priority\\tmp.dl_ok"         : "game:\\work\\tmp.dl_ok")
+#define STAGE_DL_PART_MARKER    (g_activeIsPriority ? "game:\\work_priority\\tmp.dl_part"       : "game:\\work\\tmp.dl_part")
+#define STAGE_EXTRACT_OK_MARKER (g_activeIsPriority ? "game:\\work_priority\\tmp.extract_ok"    : "game:\\work\\tmp.extract_ok")
+#define WORK_ARCHIVE_PATH       (g_activeIsPriority ? "game:\\work_priority\\tmp.7z.001"        : "game:\\work\\tmp.7z.001")
+#define WORK_ARCHIVE_RESUME     (g_activeIsPriority ? "game:\\work_priority\\tmp.7z.001.resume" : "game:\\work\\tmp.7z.001.resume")
+#define WORK_EXTRACT_DIR        (g_activeIsPriority ? "game:\\work_priority\\tmp_output"        : "game:\\work\\tmp_output")
+#define ACTIVE_QUEUE_FILE       (g_activeIsPriority ? STORE_PRIORITY_QUEUE_FILE                 : STORE_QUEUE_FILE)
 
 static bool g_userCanceledQueue = false;
 
@@ -848,11 +853,13 @@ int parseGameData(
 	}
 	else if (gamesData.downloadType == XBLA)
 	{
-		downloadStatus = getGame(std::string(gamesData.selectedGameURL), "game:\\tmp.7z.001", gamesData.outputFolder, settings.xblaPath, gamesData.downloadType, std::string(gamesData.fileFormat));
+		EnsureStoreWorkDir(g_activeIsPriority);
+		downloadStatus = getGame(std::string(gamesData.selectedGameURL), WORK_ARCHIVE_PATH, gamesData.outputFolder, settings.xblaPath, gamesData.downloadType, std::string(gamesData.fileFormat));
 	}
 	else
 	{
-		downloadStatus = getGame(std::string(gamesData.selectedGameURL), "game:\\tmp.7z.001", "game:\\tmp_output", gamesData.outputFolder, gamesData.downloadType, std::string(gamesData.fileFormat), gamesData.convertToGod, std::string(gamesData.selectedGameName), std::string(settings.xblaPath));
+		EnsureStoreWorkDir(g_activeIsPriority);
+		downloadStatus = getGame(std::string(gamesData.selectedGameURL), WORK_ARCHIVE_PATH, WORK_EXTRACT_DIR, gamesData.outputFolder, gamesData.downloadType, std::string(gamesData.fileFormat), gamesData.convertToGod, std::string(gamesData.selectedGameName), std::string(settings.xblaPath));
 	}
 
 	if (downloadStatus == EXIT_SUCCESS)
@@ -871,7 +878,26 @@ int main()
 	MakeConsole("embed:\\font", CONSOLE_COLOR_BLACK, CONSOLE_COLOR_WHITE);
 	if (!CheckGameMounted())
 		dprintf("Warning: Some paths may not be mounted\n");
+	EnsureStoreWorkDir();
+	// Migrate any legacy root working files into game:\work\ safely
+	if (GetFileAttributesA(STORE_QUEUE_FILE) == ((DWORD)-1) && GetFileAttributesA("game:\\store_queue.txt") != ((DWORD)-1))
+	{
+		MoveFileA("game:\\store_queue.txt", STORE_QUEUE_FILE);
+		MoveFileA("game:\\tmp.dl_ok", STAGE_DL_OK_MARKER);
+		MoveFileA("game:\\tmp.dl_part", STAGE_DL_PART_MARKER);
+		MoveFileA("game:\\tmp.extract_ok", STAGE_EXTRACT_OK_MARKER);
+		MoveFileA("game:\\tmp.7z.001.resume", WORK_ARCHIVE_RESUME);
+		MoveFileA("game:\\tmp_output", WORK_EXTRACT_DIR);
+		for (int p = 1; p <= 16; ++p)
+		{
+			char oldP[64], newP[64];
+			_snprintf(oldP, sizeof(oldP), "game:\\tmp.7z.%03d", p);
+			_snprintf(newP, sizeof(newP), "game:\\work\\tmp.7z.%03d", p);
+			MoveFileA(oldP, newP);
+		}
+	}
 
+	bool autoResumePrimaryNext = false;
 	while (true)
 	{
 
@@ -883,7 +909,22 @@ int main()
 		std::vector<GameData> gamesData;
 		std::vector<bool> completedItems;
 
-                if (LoadSavedStoreQueue(gamesData, completedItems))
+		bool openMainMenuToAdd = false;
+		g_activeIsPriority = false;
+
+		bool loadedQueue = false;
+		if (LoadSavedStoreQueue(gamesData, completedItems, true))
+		{
+			g_activeIsPriority = true;
+			loadedQueue = true;
+		}
+		else if (LoadSavedStoreQueue(gamesData, completedItems, false))
+		{
+			g_activeIsPriority = false;
+			loadedQueue = true;
+		}
+
+		if (loadedQueue)
 		{
 			size_t doneCount = 0;
 			const char *nextName = "Unknown";
@@ -906,31 +947,96 @@ int main()
                                 _snprintf(resumeStage, sizeof(resumeStage), "Convert local path (%s) to GOD", nextUrl);
                         } else if (nextType != XBLA &&
                                    StageMarkerMatches(STAGE_EXTRACT_OK_MARKER, std::string(nextUrl)) &&
-                                   (findFile("game:\\tmp_output", foundIso, sizeof(foundIso), ".iso.001") == EXIT_SUCCESS ||
-                                    findFile("game:\\tmp_output", foundIso, sizeof(foundIso), ".iso") == EXIT_SUCCESS)) {
+                                   (findFile(WORK_EXTRACT_DIR, foundIso, sizeof(foundIso), ".iso.001") == EXIT_SUCCESS ||
+                                    findFile(WORK_EXTRACT_DIR, foundIso, sizeof(foundIso), ".iso") == EXIT_SUCCESS)) {
                                 _snprintf(resumeStage, sizeof(resumeStage), "Stage 3: Convert verified ISO (%s) - skip download & extract", foundIso);
                         } else if (StageMarkerMatches(STAGE_DL_OK_MARKER, std::string(nextUrl)) &&
-                                   GetFileAttributesA("game:\\tmp.7z.001") != ((DWORD)-1)) {
+                                   GetFileAttributesA(WORK_ARCHIVE_PATH) != ((DWORD)-1)) {
                                 _snprintf(resumeStage, sizeof(resumeStage), "Stage 2: Extract verified archive - skip download");
                         } else if (StageMarkerMatches(STAGE_DL_PART_MARKER, std::string(nextUrl)) &&
-                                   GetFileAttributesA("game:\\tmp.7z.001.resume") != ((DWORD)-1)) {
+                                   GetFileAttributesA(WORK_ARCHIVE_RESUME) != ((DWORD)-1)) {
                                 _snprintf(resumeStage, sizeof(resumeStage), "Stage 1: Resume partial download & %s", nextIsGod ? "convert to GOD" : "extract");
                         } else {
                                 _snprintf(resumeStage, sizeof(resumeStage), "Stage 1: Download archive from Internet Archive & %s", nextIsGod ? "convert to GOD" : "extract");
                         }
-                        if (!PromptResumeStoreQueue(doneCount, gamesData.size(), nextName, nextIsGod, resumeStage))
-			{
-				remove(STORE_QUEUE_FILE);
-				ClearStageMarkers();
-				gamesData.clear();
-				completedItems.clear();
-			}
+                        if (!g_activeIsPriority && autoResumePrimaryNext)
+                        {
+                                autoResumePrimaryNext = false;
+                                dprintf("\nAutomatically resuming primary queue (%u/%u done): %s\n\n",
+                                        (unsigned int)doneCount, (unsigned int)gamesData.size(), nextName);
+                        }
+                        else
+                        {
+                                int resumeChoice = PromptResumeStoreQueue(doneCount, gamesData.size(), nextName, nextIsGod, resumeStage, g_activeIsPriority);
+                                if (resumeChoice == STORE_RESUME_CLEAR)
+                                {
+                                        remove(ACTIVE_QUEUE_FILE);
+                                        ClearStageMarkers();
+                                        remove(WORK_ARCHIVE_RESUME);
+                                        gamesData.clear();
+                                        completedItems.clear();
+                                        if (g_activeIsPriority)
+                                        {
+                                                g_activeIsPriority = false;
+                                                continue; // Immediately check primary queue next
+                                        }
+                                }
+                                else if (resumeChoice == STORE_RESUME_ADD_MORE)
+                                {
+                                        openMainMenuToAdd = true;
+                                }
+                        }
 		}
+		autoResumePrimaryNext = false;
 
-		if (gamesData.empty())
+		if (gamesData.empty() || openMainMenuToAdd)
 		{
-			gamesData = showUI();
-			completedItems.assign(gamesData.size(), false);
+			std::vector<GameData> doneGames;
+			std::vector<GameData> pendingGames;
+			for (size_t i = 0; i < gamesData.size(); ++i)
+			{
+				if (i < completedItems.size() && completedItems[i])
+					doneGames.push_back(gamesData[i]);
+				else
+					pendingGames.push_back(gamesData[i]);
+			}
+
+			bool isDownloadNowPriority = false;
+			std::vector<GameData> updatedPending = showUI(pendingGames.empty() ? NULL : &pendingGames, &isDownloadNowPriority);
+			if (!updatedPending.empty())
+			{
+				if (isDownloadNowPriority && !pendingGames.empty())
+				{
+					// Safeguard primary queue in game:\work and run "Download Now" in isolated game:\work_priority
+					g_activeIsPriority = true;
+					EnsureStoreWorkDir(true);
+					gamesData = updatedPending;
+					completedItems.assign(gamesData.size(), false);
+					SaveStoreQueueState(gamesData, completedItems, true);
+					dprintf("\n[PRIORITY] Running Download Now in game:\\work_priority\\ (primary queue preserved in game:\\work\\)...\n\n");
+				}
+				else
+				{
+					gamesData.clear();
+					completedItems.clear();
+					for (size_t i = 0; i < doneGames.size(); ++i)
+					{
+						gamesData.push_back(doneGames[i]);
+						completedItems.push_back(true);
+					}
+					for (size_t i = 0; i < updatedPending.size(); ++i)
+					{
+						gamesData.push_back(updatedPending[i]);
+						completedItems.push_back(false);
+					}
+					SaveStoreQueueState(gamesData, completedItems, g_activeIsPriority);
+				}
+			}
+			else if (openMainMenuToAdd)
+			{
+				// User backed out of main menu without starting: keep saved queue stored and return to resume prompt
+				continue;
+			}
 		}
 
 		if (gamesData.size() <= 0)
@@ -939,7 +1045,7 @@ int main()
 			goto exitFailed;
 		}
 
-		SaveStoreQueueState(gamesData, completedItems);
+		SaveStoreQueueState(gamesData, completedItems, g_activeIsPriority);
 
 		{
 			std::vector<std::string> failedItems;
@@ -957,7 +1063,7 @@ int main()
 					FlashConsoleBackground(CONSOLE_COLOR_GREEN, 1000);
 					completedItems[idx] = true;
 					succeededCount++;
-					SaveStoreQueueState(gamesData, completedItems);
+					SaveStoreQueueState(gamesData, completedItems, g_activeIsPriority);
 				}
 				else if (g_userCanceledQueue)
 				{
@@ -973,20 +1079,27 @@ int main()
 					dprintf("[QUEUE ERROR] Logged failure — skipping to next queued item...\n\n");
 					failedItems.push_back(std::string(gamesData[idx].selectedGameName));
 					ClearStageMarkers();
-					remove("game:\\tmp.7z.001.resume");
+					remove(WORK_ARCHIVE_RESUME);
 					completedItems[idx] = true;
-					SaveStoreQueueState(gamesData, completedItems);
+					SaveStoreQueueState(gamesData, completedItems, g_activeIsPriority);
 				}
 			}
 
 			if (allDownloadsSucceeded)
 			{
-				remove(STORE_QUEUE_FILE);
+				remove(ACTIVE_QUEUE_FILE);
+				if (g_activeIsPriority && GetFileAttributesA(STORE_QUEUE_FILE) != ((DWORD)-1))
+				{
+					dprintf("\nPriority Download Now complete! Automatically resuming primary queue...\n\n");
+					g_activeIsPriority = false;
+					autoResumePrimaryNext = true;
+					continue;
+				}
 				return EXIT_SUCCESS;
 			}
 			else if (!g_userCanceledQueue)
 			{
-				remove(STORE_QUEUE_FILE);
+				remove(ACTIVE_QUEUE_FILE);
 				dprintf("\n=== Queue Completed With %u Skipped Error(s) (%d Succeeded) ===\n",
 					(unsigned int)failedItems.size(), succeededCount);
 				for (size_t fi = 0; fi < failedItems.size(); ++fi)
@@ -995,6 +1108,13 @@ int main()
 				}
 				dprintf("\n");
 				FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+				if (g_activeIsPriority && GetFileAttributesA(STORE_QUEUE_FILE) != ((DWORD)-1))
+				{
+					dprintf("Priority queue finished; automatically resuming primary queue...\n\n");
+					g_activeIsPriority = false;
+					autoResumePrimaryNext = true;
+					continue;
+				}
 			}
 		}
 

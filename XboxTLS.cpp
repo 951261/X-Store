@@ -188,9 +188,12 @@ static int tls_socket_write(void* ctx, const unsigned char* buf, size_t len) {
 static void XboxTLS_SetSocketOptions(SOCKET sock) {
     BOOL opt_true = TRUE;
     DWORD timeoutMs = 15000;
+    bool isWifi = ((XNetGetEthernetLinkStatus() & XNET_ETHERNET_LINK_WIRELESS) != 0);
 
     setsockopt(sock, SOL_SOCKET, XBOX_SO_BYPASS_SECURITY, (PCSTR)&opt_true, sizeof(opt_true));
-    static const int rcvSizes[] = { 256 * 1024, 128 * 1024, 64 * 1024 };
+    static const int rcvSizesEth[]  = { 256 * 1024, 128 * 1024, 64 * 1024 };
+    static const int rcvSizesWifi[] = { 128 * 1024, 64 * 1024, 32 * 1024 };
+    const int *rcvSizes = isWifi ? rcvSizesWifi : rcvSizesEth;
     for (int i = 0; i < 3; ++i) {
         int sz = rcvSizes[i];
         if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (PCSTR)&sz, sizeof(sz)) == 0) break;

@@ -214,15 +214,29 @@ static void RenderDownloadTypeMenu(int selected, const std::vector<GameData> &ga
         enum DownloadType type = GetDownloadTypeFromIndex(i);
         if (type == DOWNLOAD_QUEUE)
         {
-            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c \x81" "Process all queued items\x9D" "%s\n",
-                      i == selected ? '>' : ' ',
-                      gamesInfo.empty() ? " (queue is empty)" : "");
+            if (i == selected)
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> Process all queued items%s\x9D\n",
+                          gamesInfo.empty() ? " (queue is empty)" : "");
+            }
+            else
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "  \x81" "Process all queued items\x9D" "%s\n",
+                          gamesInfo.empty() ? " (queue is empty)" : "");
+            }
         }
         else
         {
-            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c %s\n",
-                      i == selected ? '>' : ' ',
-                      GetDownloadTypeName(type));
+            if (i == selected)
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> %s\x9D\n",
+                          GetDownloadTypeName(type));
+            }
+            else
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "  %s\n",
+                          GetDownloadTypeName(type));
+            }
         }
     }
 
@@ -392,13 +406,22 @@ static void RenderSearchResults(const std::vector<GameEntry> &list, int selected
 
         bool isMarked = (index >= 0 && index < (int)checked.size() && checked[index]);
         char marked = isMarked ? 'x' : ' ';
-        int lineColor = isMarked ? ATG::LINE_COLOR_YELLOW : ATG::LINE_COLOR_DEFAULT;
-        _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c%c%c %2d. [%c] %.200s\n",
-                  ATG::LINE_COLOR_TAG, lineColor,
-                  index == selected ? '>' : ' ',
-                  index + 1,
-                  marked,
-                  list[index].name.c_str());
+        if (index == selected)
+        {
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> %2d. [%c] %.200s\x9D\n",
+                      index + 1,
+                      marked,
+                      list[index].name.c_str());
+        }
+        else
+        {
+            int lineColor = isMarked ? ATG::LINE_COLOR_YELLOW : ATG::LINE_COLOR_DEFAULT;
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c%c  %2d. [%c] %.200s\n",
+                      ATG::LINE_COLOR_TAG, lineColor,
+                      index + 1,
+                      marked,
+                      list[index].name.c_str());
+        }
     }
 
     _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\n\x8F" "X: Mark/Unmark\x9D" "   Y: Queue%s   A: Download Now   B: Back\nD-Pad/Left Stick: Move   LB/RB: Page\n",
@@ -543,12 +566,22 @@ static void RenderMediaResults(const std::vector<MediaEntry> list, const char *g
 
     for (int i = 0; i < (int)list.size(); ++i)
     {
-        _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c %2d. %s Disc %s version %s\n",
-                  i == selected ? '>' : ' ',
-                  i + 1,
-                  gameName ? gameName : "Selected game",
-                  list[i].disc.c_str(),
-                  list[i].version.c_str());
+        if (i == selected)
+        {
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> %2d. %s Disc %s version %s\x9D\n",
+                      i + 1,
+                      gameName ? gameName : "Selected game",
+                      list[i].disc.c_str(),
+                      list[i].version.c_str());
+        }
+        else
+        {
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "  %2d. %s Disc %s version %s\n",
+                      i + 1,
+                      gameName ? gameName : "Selected game",
+                      list[i].disc.c_str(),
+                      list[i].version.c_str());
+        }
     }
 
     _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\nA: Select   B: Back   D-Pad/Left Stick: Move\n");
@@ -808,8 +841,9 @@ std::string getURLbyIndex(const int downloadType, const int index) {
     }
 }
 
-std::vector<GameData> showUI()
+std::vector<GameData> showUI(const std::vector<GameData> *initialQueue, bool *outDownloadNowPriority)
 {
+    if (outDownloadNowPriority) *outDownloadNowPriority = false;
     Sleep(1000);
 
     // IA_login();
@@ -817,6 +851,8 @@ std::vector<GameData> showUI()
     // return std::vector<GameData>(); // REMOVE ME, this is for testing
 
     std::vector<GameData> gamesInfo;
+    if (initialQueue && !initialQueue->empty())
+        gamesInfo = *initialQueue;
 
 main_UI_loop_start:
     Sleep(250);
@@ -973,7 +1009,11 @@ main_UI_loop_start:
             searchSelection.action == SEARCH_RESULT_DOWNLOAD_NOW;
 
         if (downloadImmediately)
+        {
+            if (outDownloadNowPriority && initialQueue && !initialQueue->empty())
+                *outDownloadNowPriority = true;
             gamesInfo.clear();
+        }
 
         for (size_t s = 0; s < searchSelection.indices.size(); ++s)
         {

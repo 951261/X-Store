@@ -1,11 +1,20 @@
 #ifndef STORE_QUEUE_PERSIST_H
 #define STORE_QUEUE_PERSIST_H
 
-#define STORE_QUEUE_FILE "game:\\store_queue.txt"
+#define STORE_WORK_DIR            "game:\\work"
+#define STORE_QUEUE_FILE          "game:\\work\\store_queue.txt"
+#define STORE_PRIORITY_WORK_DIR   "game:\\work_priority"
+#define STORE_PRIORITY_QUEUE_FILE "game:\\work_priority\\store_queue.txt"
 
-static void SaveStoreQueueState(const std::vector<GameData> &games, const std::vector<bool> &completed)
+static void EnsureStoreWorkDir(bool isPriority = false)
 {
-    FILE *f = fopen(STORE_QUEUE_FILE, "w");
+    CreateDirectoryA(isPriority ? STORE_PRIORITY_WORK_DIR : STORE_WORK_DIR, NULL);
+}
+
+static void SaveStoreQueueState(const std::vector<GameData> &games, const std::vector<bool> &completed, bool isPriority = false)
+{
+    EnsureStoreWorkDir(isPriority);
+    FILE *f = fopen(isPriority ? STORE_PRIORITY_QUEUE_FILE : STORE_QUEUE_FILE, "w");
     if (!f) return;
     for (size_t i = 0; i < games.size(); ++i)
     {
@@ -23,9 +32,10 @@ static void SaveStoreQueueState(const std::vector<GameData> &games, const std::v
     fclose(f);
 }
 
-static bool LoadSavedStoreQueue(std::vector<GameData> &outGames, std::vector<bool> &outCompleted)
+static bool LoadSavedStoreQueue(std::vector<GameData> &outGames, std::vector<bool> &outCompleted, bool isPriority = false)
 {
-    FILE *f = fopen(STORE_QUEUE_FILE, "r");
+    const char *qFile = isPriority ? STORE_PRIORITY_QUEUE_FILE : STORE_QUEUE_FILE;
+    FILE *f = fopen(qFile, "r");
     if (!f) return false;
 
     char line[2048];
@@ -60,32 +70,88 @@ static bool LoadSavedStoreQueue(std::vector<GameData> &outGames, std::vector<boo
         if (!done) hasPending = true;
     }
     fclose(f);
-    if (!hasPending) { remove(STORE_QUEUE_FILE); return false; }
+    if (!hasPending) { remove(qFile); return false; }
     return true;
 }
 
-static bool PromptResumeStoreQueue(size_t doneCount, size_t totalCount, const char *nextTitle, bool isGod, const char *resumeStage)
+enum StoreResumeChoice
 {
-    ClearConsole();
-    dprintf("\x90" "Interrupted Download/Conversion Queue Found!\x9D" "\n\n");
-    dprintf("Completed:     %u of %u items\n", (unsigned int)doneCount, (unsigned int)totalCount);
-    dprintf("Next Item (#%u): %s\n", (unsigned int)(doneCount + 1), nextTitle);
-    dprintf("Output Format: %s\n", isGod ? "GOD (Games on Demand)" : "XEX (Extracted Files)");
-    dprintf("Resume Action: %s\n\n", resumeStage);
-    dprintf("  \x81" "A: Resume Queue\x9D" "\n");
-    dprintf("  \x8D" "B: Discard Saved Queue\x9D" "\n");
+    STORE_RESUME_NOW      = 1,
+    STORE_RESUME_ADD_MORE = 2,
+    STORE_RESUME_CLEAR    = 3
+};
 
+static int PromptResumeStoreQueue(size_t doneCount, size_t totalCount, const char *nextTitle, bool isGod, const char *resumeStage, bool isPriority = false)
+{
     XINPUT_STATE st;
-    while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30);
-    while (true)
+    for (;;)
     {
-        ZeroMemory(&st, sizeof(st));
-        if (XInputGetState(0, &st) == ERROR_SUCCESS)
+        ClearConsole();
+        if (isPriority)
+            dprintf("\x90" "Interrupted PRIORITY (Download Now) Queue Found!\x9D" "\n\n");
+        else
+            dprintf("\x90" "Interrupted Download/Conversion Queue Found!\x9D" "\n\n");
+        dprintf("Completed:     %u of %u items\n", (unsigned int)doneCount, (unsigned int)totalCount);
+        dprintf("Next Item (#%u): %s\n", (unsigned int)(doneCount + 1), nextTitle);
+        dprintf("Output Format: %s\n", isGod ? "GOD (Games on Demand)" : "XEX (Extracted Files)");
+        dprintf("Resume Action: %s\n", resumeStage);
+        if (isPriority)
+            dprintf("Note:          Primary queue in game:\\work\\ is safely preserved.\n\n");
+        else
+            dprintf("\n");
+        dprintf("  \x81" "A: Resume Queue Now\x9D" "\n");
+        if (!isPriority)
+            dprintf("  \x8F" "X / B: Keep Saved Queue & Add More Titles (Main Menu)\x9D" "\n");
+        dprintf("  \x8D" "Y: Clear %sQueue\x9D" "\n", isPriority ? "Priority " : "Saved ");
+
+        while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30);
+        for (;;)
         {
-            if (st.Gamepad.wButtons & XINPUT_GAMEPAD_A) { while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30); return true; }
-            if (st.Gamepad.wButtons & XINPUT_GAMEPAD_B) { while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30); return false; }
+            ZeroMemory(&st, sizeof(st));
+            if (XInputGetState(0, &st) == ERROR_SUCCESS)
+            {
+                if (st.Gamepad.wButtons & XINPUT_GAMEPAD_A)
+                {
+                    while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30);
+                    return STORE_RESUME_NOW;
+                }
+                if (!isPriority && (st.Gamepad.wButtons & (XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_B)))
+                {
+                    while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30);
+                    return STORE_RESUME_ADD_MORE;
+                }
+                if (st.Gamepad.wButtons & XINPUT_GAMEPAD_Y)
+                {
+                    while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30);
+                    ClearConsole();
+                    dprintf("\x8D" "Clear %sQueue?\x9D" "\n\n", isPriority ? "Priority " : "Saved ");
+                    dprintf("This will discard %u pending item(s) and any partial download state in this queue.\n\n",
+                            (unsigned int)(totalCount - doneCount));
+                    dprintf("  \x8D" "A: Yes, Clear Queue\x9D" "\n");
+                    dprintf("  \x81" "B: No, Go Back\x9D" "\n");
+                    for (;;)
+                    {
+                        ZeroMemory(&st, sizeof(st));
+                        if (XInputGetState(0, &st) == ERROR_SUCCESS)
+                        {
+                            if (st.Gamepad.wButtons & XINPUT_GAMEPAD_A)
+                            {
+                                while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30);
+                                return STORE_RESUME_CLEAR;
+                            }
+                            if (st.Gamepad.wButtons & XINPUT_GAMEPAD_B)
+                            {
+                                while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(30);
+                                break;
+                            }
+                        }
+                        Sleep(50);
+                    }
+                    break; // Redraw main resume prompt
+                }
+            }
+            Sleep(50);
         }
-        Sleep(50);
     }
 }
 #endif

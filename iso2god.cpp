@@ -964,12 +964,13 @@ static void ExtractTitleFromXexTail(DiscStream *disc, uint32_t xexSector, uint32
     if (compType == 2 && firstBlockSz > 24 && peOff < xexSize) {
         XMEMCODEC_PARAMETERS_LZX lzxP = { 0, winSize, 0 };
         XMEMDECOMPRESSION_CONTEXT ctx = NULL;
-        remove("game:\\xex_scan.tmp"); if (SUCCEEDED(XMemCreateDecompressionContext(XMEMCODEC_LZX, &lzxP, XMEMCOMPRESS_STREAM, &ctx)) && ctx) {
+        CreateDirectoryA("game:\\work", NULL);
+        remove("game:\\work\\xex_scan.tmp"); if (SUCCEEDED(XMemCreateDecompressionContext(XMEMCODEC_LZX, &lzxP, XMEMCOMPRESS_STREAM, &ctx)) && ctx) {
             uint64_t curOff = (uint64_t)xexSector * SECTOR_SIZE + peOff;
             uint32_t blkSz = firstBlockSz;
             std::vector<uint8_t> compBuf, decBuf(131072);
             ScanBufferForXdbfTitle(hdr, hdrLen, outTitle, outPng);
-            FILE *tf = fopen("game:\\xex_scan.tmp", "wb");
+            FILE *tf = fopen("game:\\work\\xex_scan.tmp", "wb");
             while (blkSz > 24 && blkSz < 16 * 1024 * 1024 && curOff + blkSz <= (uint64_t)xexSector * SECTOR_SIZE + xexSize) {
                 compBuf.resize(blkSz);
                 if (!disc->ReadBytes(curOff, &compBuf.front(), blkSz)) break;
@@ -989,13 +990,13 @@ static void ExtractTitleFromXexTail(DiscStream *disc, uint32_t xexSector, uint32
             }
             if (tf) fclose(tf);
             XMemDestroyDecompressionContext(ctx);
-            FILE *rf = fopen("game:\\xex_scan.tmp", "rb");
+            FILE *rf = fopen("game:\\work\\xex_scan.tmp", "rb");
             if (rf) {
                 fseek(rf, 0, SEEK_END); long fLen = ftell(rf); fseek(rf, 0, SEEK_SET);
                 ScanSeekableFileForXdbfTitle(rf, fLen, outTitle, outPng);
                 fclose(rf);
             }
-            remove("game:\\xex_scan.tmp");
+            remove("game:\\work\\xex_scan.tmp");
             if (outTitle != 0 && outTitle[0] != 0 && (!outPng || !outPng->empty())) return;
         }
     }

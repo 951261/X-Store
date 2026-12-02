@@ -152,6 +152,6 @@ bool writeCache(std::string path, const char * buffer);
 bool clearCache();
 
 bool isGodFormatEnabled();
-std::vector<GameData> showUI();
+std::vector<GameData> showUI(const std::vector<GameData> *initialQueue = NULL, bool *outDownloadNowPriority = NULL);
 
 #endif
