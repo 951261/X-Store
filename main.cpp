@@ -275,7 +275,10 @@ static std::string getPathNameIndex(std::string str, const int index)
 }
 
 #define STAGE_DL_OK_MARKER "game:\\tmp.dl_ok"
+#define STAGE_DL_PART_MARKER "game:\\tmp.dl_part"
 #define STAGE_EXTRACT_OK_MARKER "game:\\tmp.extract_ok"
+
+static bool g_userCanceledQueue = false;
 
 static bool StageMarkerMatches(const char *markerPath, const std::string &expectedUrl)
 {
@@ -302,6 +305,7 @@ static void WriteStageMarker(const char *markerPath, const std::string &url)
 static void ClearStageMarkers()
 {
 	remove(STAGE_DL_OK_MARKER);
+	remove(STAGE_DL_PART_MARKER);
 	remove(STAGE_EXTRACT_OK_MARKER);
 }
 
@@ -332,10 +336,24 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 	{
 		if (!skipDownloadOnly)
 		{
-			ClearStageMarkers();
-			if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+			bool resumePartial = StageMarkerMatches(STAGE_DL_PART_MARKER, URL) &&
+								 (GetFileAttributesA(compressedFile.c_str()) != ((DWORD)-1)) &&
+								 (GetFileAttributesA((compressedFile + ".resume").c_str()) != ((DWORD)-1));
+			if (resumePartial)
 			{
-				log_printf("Note: failed to delete all compressed file parts before beginning download\n");
+				remove(STAGE_DL_OK_MARKER);
+				remove(STAGE_EXTRACT_OK_MARKER);
+				dprintf("Found partial download for this item; attempting mid-download resume...\n");
+			}
+			else
+			{
+				ClearStageMarkers();
+				remove((compressedFile + ".resume").c_str());
+				if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+				{
+					log_printf("Note: failed to delete all compressed file parts before beginning download\n");
+				}
+				WriteStageMarker(STAGE_DL_PART_MARKER, URL);
 			}
 
 			auto headers = constructIAHeaders();
@@ -348,6 +366,7 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 			int httpStatus = downloadFileHTTPS(URL, compressedFile, NULL, NULL, true, dprintf, headers, gameTitle.empty() ? NULL : gameTitle.c_str());
 			if (httpStatus == -67) // download canceled
 			{
+				g_userCanceledQueue = true;
 				return EXIT_FAILURE;
 			}
 			else if (httpStatus == 401 || httpStatus == 403) {
@@ -361,6 +380,8 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 				return EXIT_FAILURE;
 			}
 			WriteStageMarker(STAGE_DL_OK_MARKER, URL);
+			remove(STAGE_DL_PART_MARKER);
+			remove((compressedFile + ".resume").c_str());
 		}
 
 		// Always clear any partial extraction output before extracting
@@ -891,6 +912,9 @@ int main()
                         } else if (StageMarkerMatches(STAGE_DL_OK_MARKER, std::string(nextUrl)) &&
                                    GetFileAttributesA("game:\\tmp.7z.001") != ((DWORD)-1)) {
                                 _snprintf(resumeStage, sizeof(resumeStage), "Stage 2: Extract verified archive - skip download");
+                        } else if (StageMarkerMatches(STAGE_DL_PART_MARKER, std::string(nextUrl)) &&
+                                   GetFileAttributesA("game:\\tmp.7z.001.resume") != ((DWORD)-1)) {
+                                _snprintf(resumeStage, sizeof(resumeStage), "Stage 1: Resume partial download & %s", nextIsGod ? "convert to GOD" : "extract");
                         } else {
                                 _snprintf(resumeStage, sizeof(resumeStage), "Stage 1: Download archive from Internet Archive & %s", nextIsGod ? "convert to GOD" : "extract");
                         }
@@ -917,26 +941,61 @@ int main()
 
 		SaveStoreQueueState(gamesData, completedItems);
 
-		for (size_t idx = 0; idx < gamesData.size(); ++idx)
 		{
-			if (completedItems[idx]) continue;
-			dprintf("[%u/%u] Processing %s\n", (unsigned int)(idx + 1), (unsigned int)gamesData.size(), gamesData[idx].selectedGameName);
-			int status = parseGameData(gamesData[idx], usedOutputFolders);
+			std::vector<std::string> failedItems;
+			int succeededCount = 0;
 
-			if (status != EXIT_SUCCESS)
+			for (size_t idx = 0; idx < gamesData.size(); ++idx)
 			{
-				allDownloadsSucceeded = false;
-				break;
+				if (completedItems[idx]) continue;
+				g_userCanceledQueue = false;
+				dprintf("[%u/%u] Processing %s\n", (unsigned int)(idx + 1), (unsigned int)gamesData.size(), gamesData[idx].selectedGameName);
+				int status = parseGameData(gamesData[idx], usedOutputFolders);
+
+				if (status == EXIT_SUCCESS)
+				{
+					FlashConsoleBackground(CONSOLE_COLOR_GREEN, 1000);
+					completedItems[idx] = true;
+					succeededCount++;
+					SaveStoreQueueState(gamesData, completedItems);
+				}
+				else if (g_userCanceledQueue)
+				{
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+					allDownloadsSucceeded = false;
+					break;
+				}
+				else
+				{
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+					allDownloadsSucceeded = false;
+					dprintf("\n[QUEUE ERROR] Item %u/%u failed: %s\n", (unsigned int)(idx + 1), (unsigned int)gamesData.size(), gamesData[idx].selectedGameName);
+					dprintf("[QUEUE ERROR] Logged failure — skipping to next queued item...\n\n");
+					failedItems.push_back(std::string(gamesData[idx].selectedGameName));
+					ClearStageMarkers();
+					remove("game:\\tmp.7z.001.resume");
+					completedItems[idx] = true;
+					SaveStoreQueueState(gamesData, completedItems);
+				}
 			}
 
-			completedItems[idx] = true;
-			SaveStoreQueueState(gamesData, completedItems);
-		}
-
-		if (allDownloadsSucceeded)
-		{
-			remove(STORE_QUEUE_FILE);
-			return EXIT_SUCCESS;
+			if (allDownloadsSucceeded)
+			{
+				remove(STORE_QUEUE_FILE);
+				return EXIT_SUCCESS;
+			}
+			else if (!g_userCanceledQueue)
+			{
+				remove(STORE_QUEUE_FILE);
+				dprintf("\n=== Queue Completed With %u Skipped Error(s) (%d Succeeded) ===\n",
+					(unsigned int)failedItems.size(), succeededCount);
+				for (size_t fi = 0; fi < failedItems.size(); ++fi)
+				{
+					dprintf("  [FAILED] %s\n", failedItems[fi].c_str());
+				}
+				dprintf("\n");
+				FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+			}
 		}
 
 	exitFailed:

@@ -75,6 +75,17 @@ public:
     // method for rendering the console
     VOID            Render();
 
+    // Temporarily flash the console background color (e.g. green on success, red on error)
+    VOID            FlashBackground( D3DCOLOR colFlash, DWORD dwDurationMs )
+    {
+        D3DCOLOR prev = m_colBackColor;
+        m_colBackColor = colFlash;
+        Render();
+        Sleep( dwDurationMs );
+        m_colBackColor = prev;
+        Render();
+    }
+
     // method for scrolling the text window up/down
     VOID            ScrollUp( INT nLines );
 
