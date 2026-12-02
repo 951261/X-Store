@@ -1,7 +1,12 @@
+#if defined(_XBOX)
 #include <xtl.h>
 #include <xcompress.h>
 #include <xgraphics.h>
 #include <d3dx9.h>
+#else
+#include <windows.h>
+#include <d3d9.h>
+#endif
 #include <stdint.h>
 #ifndef INVALID_FILE_ATTRIBUTES
 #define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
@@ -818,9 +823,9 @@ static void ScanBufferForXdbfTitle(const uint8_t *tbuf, uint32_t toRead, wchar_t
                         uint16_t blen = RdBE16(&tbuf[cur + 2]);
                         cur += 4;
                         if (cur + blen > toRead) break;
-                        if ((sid == 0x8000 || outTitle[0] == 0) && blen >= 2) {
-                            int chars = blen < 127 ? blen : 127;
-                            for (int k = 0; k < chars; ++k) outTitle[k] = (wchar_t)(unsigned char)tbuf[cur + k];
+                        if (sid == 0x8000 && blen >= 2) {
+                            int chars = (blen / 2) < 127 ? (blen / 2) : 127;
+                            for (int k = 0; k < chars; ++k) outTitle[k] = (wchar_t)RdBE16(&tbuf[cur + k * 2]);
                             outTitle[chars] = 0;
                         }
                         cur += blen;
@@ -828,28 +833,104 @@ static void ScanBufferForXdbfTitle(const uint8_t *tbuf, uint32_t toRead, wchar_t
                 }
             }
         }
-        if (outTitle[0] != 0) return;
+        if (outTitle[0] != 0 && (!outPng || !outPng->empty())) return;
+    }
+}
+
+static void ScanSeekableFileForXdbfTitle(FILE *rf, long fLen, wchar_t *outTitle, std::vector<uint8_t> *outPng) {
+    if (!rf || fLen < 0x40) return;
+    const uint32_t CHUNK = 131072U;
+    std::vector<uint8_t> wBuf(CHUNK + 64U, 0);
+    for (long pos = 0; pos < fLen; pos += (long)CHUNK) {
+        fseek(rf, pos, SEEK_SET);
+        size_t nRead = fread(&wBuf.front(), 1, CHUNK + 64U, rf);
+        if (nRead < 0x18) break;
+        for (size_t p = 0; p + 0x18 <= nRead; p += 4) {
+            if (memcmp(&wBuf[p], "XDBF", 4) != 0) continue;
+            long xdbfPos = pos + (long)p;
+            uint32_t entTblLen = RdBE32(&wBuf[p + 0x08]);
+            uint32_t entCount  = RdBE32(&wBuf[p + 0x0C]);
+            uint32_t freeLen   = RdBE32(&wBuf[p + 0x10]);
+            if (entCount == 0 || entCount > 4096 || entTblLen > 4096 || freeLen > 4096) continue;
+            long dataBase = xdbfPos + 0x18L + (long)entTblLen * 18L + (long)freeLen * 8L;
+            if (dataBase >= fLen) continue;
+            std::vector<uint8_t> tbl(entCount * 18U, 0);
+            fseek(rf, xdbfPos + 0x18L, SEEK_SET);
+            if (fread(&tbl.front(), 1, tbl.size(), rf) != tbl.size()) continue;
+            std::vector<uint8_t> fallbackPng;
+            for (uint32_t e = 0; e < entCount; ++e) {
+                const uint8_t *ent = &tbl[e * 18U];
+                uint16_t ns   = RdBE16(ent);
+                uint32_t idLo = RdBE32(ent + 6);
+                uint32_t dOff = RdBE32(ent + 10);
+                uint32_t dSz  = RdBE32(ent + 14);
+                long entryAbs = dataBase + (long)dOff;
+                if (entryAbs < dataBase || entryAbs + (long)dSz > fLen) continue;
+                if (outPng && ns != 3 && dSz >= 16 && dSz <= 262144) {
+                    bool isTitleIcon = (ns == 2 && idLo == 0x8000);
+                    if (isTitleIcon || (outPng->empty() && fallbackPng.empty())) {
+                        std::vector<uint8_t> eb(dSz, 0);
+                        fseek(rf, entryAbs, SEEK_SET);
+                        if (fread(&eb.front(), 1, dSz, rf) == dSz) {
+                            for (uint32_t sOff = 0; sOff + 8 <= dSz && sOff <= 64; ++sOff) {
+                                if (eb[sOff] == 0x89 && eb[sOff + 1] == 0x50 && eb[sOff + 2] == 0x4E && eb[sOff + 3] == 0x47) {
+                                    std::vector<uint8_t> decoded;
+                                    FitPngTo16KB(&eb[sOff], dSz - sOff, decoded);
+                                    if (!decoded.empty()) {
+                                        if (isTitleIcon) *outPng = decoded;
+                                        else if (fallbackPng.empty()) fallbackPng = decoded;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (outTitle && outTitle[0] == 0 && ns == 3 && idLo == 1 && dSz >= 16 && dSz <= 262144) {
+                    std::vector<uint8_t> xb(dSz, 0);
+                    fseek(rf, entryAbs, SEEK_SET);
+                    if (fread(&xb.front(), 1, dSz, rf) == dSz && memcmp(&xb.front(), "XSTR", 4) == 0) {
+                        uint16_t sc = RdBE16(&xb[12]);
+                        uint32_t cur = 14;
+                        for (uint16_t s = 0; s < sc && cur + 4 <= dSz; ++s) {
+                            uint16_t sid = RdBE16(&xb[cur]);
+                            uint16_t blen = RdBE16(&xb[cur + 2]);
+                            cur += 4;
+                            if (cur + blen > dSz) break;
+                            if (sid == 0x8000 && blen >= 2) {
+                                int chars = (blen / 2) < 127 ? (blen / 2) : 127;
+                                for (int k = 0; k < chars; ++k) outTitle[k] = (wchar_t)RdBE16(&xb[cur + k * 2]);
+                                outTitle[chars] = 0;
+                            }
+                            cur += blen;
+                        }
+                    }
+                }
+            }
+            if (outPng && outPng->empty() && !fallbackPng.empty()) *outPng = fallbackPng;
+            if ((!outTitle || outTitle[0] != 0) && (!outPng || !outPng->empty())) return;
+        }
     }
 }
 
 static void ExtractTitleFromXexTail(DiscStream *disc, uint32_t xexSector, uint32_t xexSize, wchar_t *outTitle, std::vector<uint8_t> *outPng = NULL) {
     if (xexSize < 0x100) return;
-    if (outTitle != 0 && (!outPng || !outPng->empty())) return;
+    if (outTitle != 0 && outTitle[0] != 0 && (!outPng || !outPng->empty())) return;
 
     // 1. Fast scan of unencrypted tail & head (works for decrypted/dev XEXs)
     const uint32_t CHUNK = 262144U;
     std::vector<uint8_t> tbuf(CHUNK + 32768U, 0);
-    uint32_t tailStart = (xexSize > 1048576U) ? (xexSize - 1048576U) : 0U;
+    uint32_t tailStart = 0U;
     for (uint32_t base = tailStart; base < xexSize; base += CHUNK) {
         uint32_t toRead = (xexSize - base) > (CHUNK + 32768U) ? (CHUNK + 32768U) : (xexSize - base);
         if (!disc->ReadBytes((uint64_t)xexSector * SECTOR_SIZE + base, &tbuf.front(), toRead)) break;
         ScanBufferForXdbfTitle(&tbuf.front(), toRead, outTitle, outPng);
-        if (outTitle != 0 && (!outPng || !outPng->empty())) return;
+        if (outTitle != 0 && outTitle[0] != 0 && (!outPng || !outPng->empty())) return;
     }
 
     // 2. Read XEX2 header & derive per-game AES-128 key if retail-encrypted (encType == 1)
-    std::vector<uint8_t> hdrV(0x2000, 0); uint8_t *hdr = &hdrV.front();
-    uint32_t hdrLen = (xexSize < 0x2000U) ? xexSize : 0x2000U;
+    std::vector<uint8_t> hdrV(0x10000, 0); uint8_t *hdr = &hdrV.front();
+    uint32_t hdrLen = (xexSize < 0x10000U) ? xexSize : 0x10000U;
     if (!disc->ReadBytes((uint64_t)xexSector * SECTOR_SIZE, hdr, hdrLen)) return;
     uint32_t peOff = RdBE32(&hdr[0x08]), certOff = RdBE32(&hdr[0x10]), optCount = RdBE32(&hdr[0x14]);
     uint16_t encType = 0, compType = 0;
@@ -886,9 +967,10 @@ static void ExtractTitleFromXexTail(DiscStream *disc, uint32_t xexSector, uint32
         remove("game:\\xex_scan.tmp"); if (SUCCEEDED(XMemCreateDecompressionContext(XMEMCODEC_LZX, &lzxP, XMEMCOMPRESS_STREAM, &ctx)) && ctx) {
             uint64_t curOff = (uint64_t)xexSector * SECTOR_SIZE + peOff;
             uint32_t blkSz = firstBlockSz;
-            std::vector<uint8_t> compBuf, decBuf(2097152);
+            std::vector<uint8_t> compBuf, decBuf(131072);
             ScanBufferForXdbfTitle(hdr, hdrLen, outTitle, outPng);
-            while (blkSz > 24 && blkSz < 32 * 1024 * 1024 && curOff + blkSz <= (uint64_t)xexSector * SECTOR_SIZE + xexSize) {
+            FILE *tf = fopen("game:\\xex_scan.tmp", "wb");
+            while (blkSz > 24 && blkSz < 16 * 1024 * 1024 && curOff + blkSz <= (uint64_t)xexSector * SECTOR_SIZE + xexSize) {
                 compBuf.resize(blkSz);
                 if (!disc->ReadBytes(curOff, &compBuf.front(), blkSz)) break;
                 if (hasAes) XeCryptAesCbc(&gameAes, &compBuf.front(), (DWORD)(blkSz & ~15U), &compBuf.front(), aesIv, FALSE);
@@ -898,46 +980,41 @@ static void ExtractTitleFromXexTail(DiscStream *disc, uint32_t xexSector, uint32
                 while (srcRem > 0) {
                     SIZE_T dstLen = decBuf.size(), srcUsed = srcRem;
                     XMemDecompressStream(ctx, &decBuf.front(), &dstLen, pSrc, &srcUsed);
-                    if (dstLen > 0) {
-                        FILE *tf = fopen("game:\\xex_scan.tmp", "ab");
-                        if (tf) { fwrite(&decBuf.front(), 1, dstLen, tf); fclose(tf); }
-                    }
+                    if (dstLen > 0 && tf) fwrite(&decBuf.front(), 1, dstLen, tf);
                     if (srcUsed == 0) break;
                     pSrc += srcUsed; srcRem -= srcUsed;
                 }
                 if (nextBlk == 0) break;
                 curOff += blkSz; blkSz = nextBlk;
             }
+            if (tf) fclose(tf);
             XMemDestroyDecompressionContext(ctx);
             FILE *rf = fopen("game:\\xex_scan.tmp", "rb");
             if (rf) {
                 fseek(rf, 0, SEEK_END); long fLen = ftell(rf); fseek(rf, 0, SEEK_SET);
-                std::vector<uint8_t> wBuf(CHUNK + 32768U, 0);
-                for (long pos = 0; pos < fLen; pos += (long)CHUNK) {
-                    fseek(rf, pos, SEEK_SET);
-                    size_t nRead = fread(&wBuf.front(), 1, CHUNK + 32768U, rf);
-                    if (nRead == 0) break;
-                    ScanBufferForXdbfTitle(&wBuf.front(), (uint32_t)nRead, outTitle, outPng);
-                    if (outTitle != 0 && (!outPng || !outPng->empty())) break;
-                }
+                ScanSeekableFileForXdbfTitle(rf, fLen, outTitle, outPng);
                 fclose(rf);
             }
             remove("game:\\xex_scan.tmp");
-            if (outTitle != 0 && (!outPng || !outPng->empty())) return;
+            if (outTitle != 0 && outTitle[0] != 0 && (!outPng || !outPng->empty())) return;
         }
     }
 
-    // 4. Basic / Uncompressed XEX2 (compType == 1): decrypt PE payload in chunks with AES-128-CBC & scan
+    // 4. Basic / Uncompressed XEX2 (compType == 1): decrypt PE payload in memory with overlapping window & scan
     if (peOff < xexSize) {
-        std::vector<uint8_t> peChunk(CHUNK);
+        std::vector<uint8_t> peBuf(CHUNK + 32768U, 0);
+        uint32_t carry = 0;
         for (uint32_t off = peOff; off + 16 <= xexSize; off += CHUNK) {
             uint32_t toRead = (xexSize - off) > CHUNK ? CHUNK : (xexSize - off);
             uint32_t aligned = toRead & ~15U;
             if (aligned == 0) break;
-            if (!disc->ReadBytes((uint64_t)xexSector * SECTOR_SIZE + off, &peChunk.front(), aligned)) break;
-            if (hasAes) XeCryptAesCbc(&gameAes, &peChunk.front(), (DWORD)aligned, &peChunk.front(), aesIv, FALSE);
-            ScanBufferForXdbfTitle(&peChunk.front(), aligned, outTitle, outPng);
-            if (outTitle != 0 && (!outPng || !outPng->empty())) return;
+            if (!disc->ReadBytes((uint64_t)xexSector * SECTOR_SIZE + off, &peBuf[carry], aligned)) break;
+            if (hasAes) XeCryptAesCbc(&gameAes, &peBuf[carry], (DWORD)aligned, &peBuf[carry], aesIv, FALSE);
+            uint32_t totalAvail = carry + aligned;
+            ScanBufferForXdbfTitle(&peBuf.front(), totalAvail, outTitle, outPng);
+            if (outTitle != 0 && outTitle[0] != 0 && (!outPng || !outPng->empty())) return;
+            carry = (totalAvail > 32768U) ? 32768U : totalAvail;
+            if (carry > 0) memmove(&peBuf.front(), &peBuf[totalAvail - carry], carry);
         }
     }
 }
@@ -970,10 +1047,25 @@ static bool ParseXexMetadata(DiscStream *disc, uint32_t sec, uint32_t sz, GameMe
     return meta.titleId != 0;
 }
 
+static uint32_t XbeVaToFileOff(const uint8_t *shBuf, uint32_t numSecs, uint32_t baseAddr, uint32_t va, uint32_t xbeSize) {
+    for (uint32_t i = 0; i < numSecs; ++i) {
+        const uint8_t *sh = &shBuf[i * 0x38];
+        uint32_t vAddr = Swap32(*(const uint32_t *)&sh[0x04]);
+        uint32_t vSize = Swap32(*(const uint32_t *)&sh[0x08]);
+        uint32_t rAddr = Swap32(*(const uint32_t *)&sh[0x0C]);
+        if (va >= vAddr && va < vAddr + vSize) {
+            uint32_t off = rAddr + (va - vAddr);
+            if (off < xbeSize) return off;
+        }
+    }
+    if (va >= baseAddr && (va - baseAddr) < xbeSize) return va - baseAddr;
+    return 0xFFFFFFFFU;
+}
+
 static void ExtractXbeXtimagePng(DiscStream *disc, uint32_t sec, uint32_t sz, const uint8_t *hdr, uint32_t baseAddr, std::vector<uint8_t> &outPng) {
     uint32_t numSecs = Swap32(*(uint32_t *)&hdr[0x11C]);
     uint32_t secHdrAddr = Swap32(*(uint32_t *)&hdr[0x120]);
-    if (numSecs == 0 || numSecs > 64 || secHdrAddr < baseAddr) return;
+    if (numSecs == 0 || numSecs > 128 || secHdrAddr < baseAddr) return;
     uint32_t secOff = secHdrAddr - baseAddr;
     if ((uint64_t)secOff + (uint64_t)numSecs * 0x38ULL > sz) return;
     std::vector<uint8_t> shBuf(numSecs * 0x38);
@@ -983,53 +1075,72 @@ static void ExtractXbeXtimagePng(DiscStream *disc, uint32_t sec, uint32_t sz, co
         uint32_t rawAddr = Swap32(*(uint32_t *)&sh[0x0C]);
         uint32_t rawSize = Swap32(*(uint32_t *)&sh[0x10]);
         uint32_t nameAddr = Swap32(*(uint32_t *)&sh[0x14]);
-        if (nameAddr < baseAddr || (nameAddr - baseAddr) + 12 > sz) continue;
+        uint32_t nameOff = XbeVaToFileOff(&shBuf.front(), numSecs, baseAddr, nameAddr, sz);
+        if (nameOff == 0xFFFFFFFFU || nameOff + 10 > sz) continue;
         std::vector<char> snameV(16, 0); char *sname = &snameV.front();
-        if (!disc->ReadBytes((uint64_t)sec * SECTOR_SIZE + (nameAddr - baseAddr), sname, 10)) continue;
+        if (!disc->ReadBytes((uint64_t)sec * SECTOR_SIZE + nameOff, sname, 10)) continue;
         if (strcmp(sname, "$$XTIMAGE") != 0 && strcmp(sname, "$$XSIMAGE") != 0) continue;
-        if (rawSize < 0x30 || rawSize > 65536 || (uint64_t)rawAddr + rawSize > sz) continue;
+        if (rawSize < 0x30 || rawSize > 1048576 || (uint64_t)rawAddr + rawSize > sz) continue;
         std::vector<uint8_t> xpr(rawSize);
         if (!disc->ReadBytes((uint64_t)sec * SECTOR_SIZE + rawAddr, &xpr.front(), rawSize)) continue;
         uint32_t dataStart = 0;
-        if (memcmp(&xpr.front(), "XPR0", 4) == 0) dataStart = Swap32(*(uint32_t *)(&xpr.front() + 8));
-        else if (rawSize != 8192 && rawSize != 2048) continue;
+        if (memcmp(&xpr.front(), "XPR0", 4) == 0) {
+            dataStart = Swap32(*(uint32_t *)(&xpr.front() + 8));
+        } else if (rawSize != 8192 && rawSize != 2048 && rawSize != 16384 && rawSize != 4096 && rawSize != 65536) {
+            continue;
+        }
         if (dataStart >= rawSize) continue;
         uint32_t dxtBytes = rawSize - dataStart;
-        UINT dim = (dxtBytes >= 8192) ? 128 : ((dxtBytes >= 2048) ? 64 : 0);
+        UINT dim = 0; int mode = 1; // 1=DXT1, 2=ARGB32, 3=DXT3/5
+        if (dxtBytes >= 65536) { dim = 128; mode = 2; }
+        else if (dxtBytes >= 16384) { dim = 128; mode = 3; }
+        else if (dxtBytes >= 8192) { dim = 128; mode = 1; }
+        else if (dxtBytes >= 4096) { dim = 64; mode = 3; }
+        else if (dxtBytes >= 2048) { dim = 64; mode = 1; }
         if (dim == 0) continue;
 
         UINT argbBytes = dim * dim * 4;
         void *physMem = XPhysicalAlloc(argbBytes, MAXULONG_PTR, 128, PAGE_READWRITE);
         if (!physMem) continue;
         uint32_t *dstPixels = (uint32_t *)physMem;
+        memset(dstPixels, 0, argbBytes);
         const uint8_t *src = &xpr[dataStart];
-        UINT bw = dim / 4, bh = dim / 4;
-        for (UINT by = 0; by < bh; ++by) {
-            for (UINT bx = 0; bx < bw; ++bx) {
-                const uint8_t *blk = src + (by * bw + bx) * 8;
-                uint16_t c0 = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
-                uint16_t c1 = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
-                uint32_t bits = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) | ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
-                std::vector<uint32_t> pal(4, 0);
-                uint32_t r0 = ((c0 >> 11) & 0x1F) * 255 / 31;
-                uint32_t g0 = ((c0 >> 5) & 0x3F) * 255 / 63;
-                uint32_t b0 = (c0 & 0x1F) * 255 / 31;
-                uint32_t r1 = ((c1 >> 11) & 0x1F) * 255 / 31;
-                uint32_t g1 = ((c1 >> 5) & 0x3F) * 255 / 63;
-                uint32_t b1 = (c1 & 0x1F) * 255 / 31;
-                pal[0] = 0xFF000000U | (r0 << 16) | (g0 << 8) | b0;
-                pal[1] = 0xFF000000U | (r1 << 16) | (g1 << 8) | b1;
-                if (c0 > c1) {
-                    pal[2] = 0xFF000000U | (((2 * r0 + r1) / 3) << 16) | (((2 * g0 + g1) / 3) << 8) | ((2 * b0 + b1) / 3);
-                    pal[3] = 0xFF000000U | (((r0 + 2 * r1) / 3) << 16) | (((g0 + 2 * g1) / 3) << 8) | ((b0 + 2 * b1) / 3);
-                } else {
-                    pal[2] = 0xFF000000U | (((r0 + r1) / 2) << 16) | (((g0 + g1) / 2) << 8) | ((b0 + b1) / 2);
-                    pal[3] = 0x00000000U;
-                }
-                for (UINT py = 0; py < 4; ++py) {
-                    for (UINT px = 0; px < 4; ++px) {
-                        uint32_t code = (bits >> ((py * 4 + px) * 2)) & 3U;
-                        dstPixels[(by * 4 + py) * dim + (bx * 4 + px)] = pal[code];
+        if (mode == 2) {
+            for (UINT pIdx = 0; pIdx < dim * dim && (pIdx * 4 + 3) < dxtBytes; ++pIdx) {
+                dstPixels[pIdx] = ((uint32_t)src[pIdx*4+3] << 24) | ((uint32_t)src[pIdx*4+2] << 16) | ((uint32_t)src[pIdx*4+1] << 8) | (uint32_t)src[pIdx*4+0];
+            }
+        } else {
+            UINT blkStride = (mode == 3) ? 16 : 8;
+            UINT bw = dim / 4, bh = dim / 4;
+            for (UINT by = 0; by < bh; ++by) {
+                for (UINT bx = 0; bx < bw; ++bx) {
+                    UINT bIdx = by * bw + bx;
+                    if ((bIdx + 1) * blkStride > dxtBytes) break;
+                    const uint8_t *blk = src + bIdx * blkStride + ((mode == 3) ? 8 : 0);
+                    uint16_t c0 = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+                    uint16_t c1 = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
+                    uint32_t bits = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) | ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
+                    std::vector<uint32_t> pal(4, 0);
+                    uint32_t r0 = ((c0 >> 11) & 0x1F) * 255 / 31;
+                    uint32_t g0 = ((c0 >> 5) & 0x3F) * 255 / 63;
+                    uint32_t b0 = (c0 & 0x1F) * 255 / 31;
+                    uint32_t r1 = ((c1 >> 11) & 0x1F) * 255 / 31;
+                    uint32_t g1 = ((c1 >> 5) & 0x3F) * 255 / 63;
+                    uint32_t b1 = (c1 & 0x1F) * 255 / 31;
+                    pal[0] = 0xFF000000U | (r0 << 16) | (g0 << 8) | b0;
+                    pal[1] = 0xFF000000U | (r1 << 16) | (g1 << 8) | b1;
+                    if (c0 > c1) {
+                        pal[2] = 0xFF000000U | (((2 * r0 + r1) / 3) << 16) | (((2 * g0 + g1) / 3) << 8) | ((2 * b0 + b1) / 3);
+                        pal[3] = 0xFF000000U | (((r0 + 2 * r1) / 3) << 16) | (((g0 + 2 * g1) / 3) << 8) | ((b0 + 2 * b1) / 3);
+                    } else {
+                        pal[2] = 0xFF000000U | (((r0 + r1) / 2) << 16) | (((g0 + g1) / 2) << 8) | ((b0 + b1) / 2);
+                        pal[3] = 0x00000000U;
+                    }
+                    for (UINT py = 0; py < 4; ++py) {
+                        for (UINT px = 0; px < 4; ++px) {
+                            uint32_t code = (bits >> ((py * 4 + px) * 2)) & 3U;
+                            dstPixels[(by * 4 + py) * dim + (bx * 4 + px)] = pal[code];
+                        }
                     }
                 }
             }
@@ -1055,7 +1166,6 @@ static void ExtractXbeXtimagePng(DiscStream *disc, uint32_t sec, uint32_t sz, co
         if (!outPng.empty()) return;
     }
 }
-
 static bool ParseXbeMetadata(DiscStream *disc, uint32_t sec, uint32_t sz, GameMeta &meta) {
     if (sz < 0x200) return false;
     uint8_t hdr[0x200];
@@ -1508,14 +1618,8 @@ int ConvertToGodStandalone(const char *sourcePath, const char *contentRoot, cons
     WriteBE64(live + 0x3A1, totalContainerBytes);
     WriteBE32(live + 0x3A9, 0x00000001);
 
-    for (int i = 0; i < 128 && meta.titleName[i]; ++i) {
-        uint16_t be = (uint16_t)meta.titleName[i];
-        memcpy(live + 0x411 + i * 2, &be, 2);
-        memcpy(live + 0x1691 + i * 2, &be, 2);
-    }
-
     if (meta.titleName[0] != 0) {
-        memset(live + 0x411, 0, 0x100);
+        memset(live + 0x411, 0, 0x900);
         memset(live + 0x1691, 0, 0x80);
         for (int k = 0; k < 63 && meta.titleName[k]; ++k) {
             uint16_t ch = (uint16_t)meta.titleName[k];
@@ -1530,6 +1634,8 @@ int ConvertToGodStandalone(const char *sourcePath, const char *contentRoot, cons
         uint32_t pLen = (uint32_t)meta.pngIcon.size();
         WriteBE32(live + 0x1712, pLen);
         WriteBE32(live + 0x1716, pLen);
+        WriteBE32(live + 0x5712, pLen);
+        WriteBE32(live + 0x5716, pLen);
         memcpy(live + 0x171A, &meta.pngIcon.front(), pLen);
         memcpy(live + 0x571A, &meta.pngIcon.front(), pLen);
     }
@@ -1550,30 +1656,15 @@ int ConvertToGodStandalone(const char *sourcePath, const char *contentRoot, cons
 }
 
 class GodDiscStream : public DiscStream {
-    std::string dataDir; uint64_t totalDataBytes; uint32_t cachedPart; HANDLE cachedHandle;
-public:
-    GodDiscStream() : totalDataBytes(0), cachedPart(0xFFFFFFFF), cachedHandle(INVALID_HANDLE_VALUE) {}
-    ~GodDiscStream() { if (cachedHandle != INVALID_HANDLE_VALUE) CloseHandle(cachedHandle); }
-    bool Open(const char *hdrPath) {
-        HANDLE h = CreateFileA(hdrPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        LARGE_INTEGER fsz; if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart != 0xB000) { CloseHandle(h); return false; }
-        uint8_t hdr[0x3B0]; DWORD rb = 0; if (!ReadFile(h, hdr, sizeof(hdr), &rb, NULL) || rb != sizeof(hdr)) { CloseHandle(h); return false; } CloseHandle(h);
-        if (memcmp(hdr, "LIVE", 4) != 0 && memcmp(hdr, "CON ", 4) != 0 && memcmp(hdr, "PIRS", 4) != 0) return false;
-        dataDir = std::string(hdrPath) + ".data"; uint32_t blocks = 0; for (uint32_t p = 0; p < 64; ++p) { std::vector<char> pb(512, 0); _snprintf(&pb.front(), 512, "%s\\Data%04u", dataDir.c_str(), p); if (GetFileAttributesA(&pb.front()) == INVALID_FILE_ATTRIBUTES) break; blocks += (uint32_t)DATA_BLOCKS_PER_PART; }
-        if (blocks == 0) return false;
-        totalDataBytes = (uint64_t)blocks * BLOCK_SIZE;
-        return GetFileAttributesA(dataDir.c_str()) != INVALID_FILE_ATTRIBUTES;
-    }
-    uint64_t TotalBytes() const { return totalDataBytes; }
-    bool ReadBytes(uint64_t offset, void *buf, size_t len) {
+    std::string dataDir; uint64_t totalDataBytes; uint64_t baseOffset; uint64_t partDataBlocks; uint32_t cachedPart; HANDLE cachedHandle;
+    bool ReadRawGod(uint64_t offset, void *buf, size_t len) {
         memset(buf, 0, len); if (offset >= totalDataBytes) return true;
         uint8_t *dst = (uint8_t *)buf; size_t rem = len;
         if (offset + rem > totalDataBytes) rem = (size_t)(totalDataBytes - offset);
         while (rem > 0) {
             uint64_t dataBlock = offset / BLOCK_SIZE; size_t blockOff = (size_t)(offset % BLOCK_SIZE);
-            uint32_t partIdx = (uint32_t)(dataBlock / DATA_BLOCKS_PER_PART); uint64_t blockInPart = dataBlock % DATA_BLOCKS_PER_PART;
-            uint64_t leadHashes = (partIdx == 0) ? 2ULL : 1ULL; uint64_t physOff = (leadHashes + (blockInPart / BLOCKS_PER_SUBTABLE) + blockInPart) * BLOCK_SIZE + blockOff;
+            uint32_t partIdx = (uint32_t)(dataBlock / partDataBlocks); uint64_t blockInPart = dataBlock % partDataBlocks;
+            uint64_t leadHashes = 2ULL; uint64_t physOff = (leadHashes + (blockInPart / BLOCKS_PER_SUBTABLE) + blockInPart) * BLOCK_SIZE + blockOff;
             if (cachedPart != partIdx) {
                 if (cachedHandle != INVALID_HANDLE_VALUE) { CloseHandle(cachedHandle); cachedHandle = INVALID_HANDLE_VALUE; }
                 std::vector<char> pBuf(512, 0); char *pPath = &pBuf.front(); _snprintf(pPath, 512, "%s\\Data%04u", dataDir.c_str(), partIdx);
@@ -1583,11 +1674,59 @@ public:
             size_t maxContig = (size_t)((BLOCKS_PER_SUBTABLE - (blockInPart % BLOCKS_PER_SUBTABLE)) * BLOCK_SIZE - blockOff);
             size_t chunk = rem < maxContig ? rem : maxContig;
             LARGE_INTEGER li; li.QuadPart = (LONGLONG)physOff; SetFilePointerEx(cachedHandle, li, NULL, FILE_BEGIN);
-            DWORD rb = 0; if (!ReadFile(cachedHandle, dst, (DWORD)chunk, &rb, NULL) || rb != (DWORD)chunk) return false;
-            dst += chunk; offset += chunk; rem -= chunk;
+            DWORD rb = 0; if (!ReadFile(cachedHandle, dst, (DWORD)chunk, &rb, NULL) || rb == 0) return false;
+            dst += rb; offset += rb; rem -= rb;
+            if (rb < (DWORD)chunk) break;
+        }
+        return rem == 0;
+    }
+public:
+    GodDiscStream() : totalDataBytes(0), baseOffset(0), partDataBlocks(DATA_BLOCKS_PER_PART), cachedPart(0xFFFFFFFF), cachedHandle(INVALID_HANDLE_VALUE) {}
+    ~GodDiscStream() { if (cachedHandle != INVALID_HANDLE_VALUE) CloseHandle(cachedHandle); }
+    bool Open(const char *hdrPath) {
+        HANDLE h = CreateFileA(hdrPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER fsz; if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart != 0xB000) { CloseHandle(h); return false; }
+        uint8_t hdr[0x3B0]; DWORD rb = 0; if (!ReadFile(h, hdr, sizeof(hdr), &rb, NULL) || rb != sizeof(hdr)) { CloseHandle(h); return false; } CloseHandle(h);
+        if (memcmp(hdr, "LIVE", 4) != 0 && memcmp(hdr, "CON ", 4) != 0 && memcmp(hdr, "PIRS", 4) != 0) return false;
+        dataDir = std::string(hdrPath) + ".data";
+        uint64_t total = 0;
+        partDataBlocks = DATA_BLOCKS_PER_PART;
+        for (uint32_t p = 0; p < 64; ++p) {
+            std::vector<char> pb(512, 0);
+            _snprintf(&pb.front(), 512, "%s\\Data%04u", dataDir.c_str(), p);
+            HANDLE ph = CreateFileA(&pb.front(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (ph == INVALID_HANDLE_VALUE) break;
+            LARGE_INTEGER pSz;
+            BOOL okSz = GetFileSizeEx(ph, &pSz);
+            CloseHandle(ph);
+            if (!okSz || pSz.QuadPart <= (LONGLONG)BLOCK_SIZE) break;
+            uint64_t physBlocks = (uint64_t)pSz.QuadPart / BLOCK_SIZE;
+            if (p == 0 && physBlocks >= 41821ULL) partDataBlocks = 204ULL * 204ULL;
+            if (physBlocks <= 2ULL) break;
+            uint64_t remBlocks = physBlocks - 1ULL;
+            uint64_t subTables = (remBlocks + BLOCKS_PER_SUBTABLE) / (BLOCKS_PER_SUBTABLE + 1ULL);
+            uint64_t dataBlocks = (remBlocks > subTables) ? (remBlocks - subTables) : 0;
+            if (dataBlocks > partDataBlocks) dataBlocks = partDataBlocks;
+            total += dataBlocks * BLOCK_SIZE;
+        }
+        if (total == 0) return false;
+        totalDataBytes = total;
+        baseOffset = 0;
+        const uint64_t offsets[4] = { 0ULL, 0x2080000ULL, 0xFD90000ULL, 0x18300000ULL };
+        char magic[20] = {0};
+        for (size_t i = 0; i < 4; ++i) {
+            if (totalDataBytes > offsets[i] + 32 * SECTOR_SIZE + 20) {
+                if (ReadRawGod(offsets[i] + 32 * SECTOR_SIZE, magic, 20) && memcmp(magic, "MICROSOFT*XBOX*MEDIA", 20) == 0) {
+                    baseOffset = offsets[i];
+                    break;
+                }
+            }
         }
         return true;
     }
+    uint64_t TotalBytes() const { return (totalDataBytes > baseOffset) ? (totalDataBytes - baseOffset) : 0; }
+    bool ReadBytes(uint64_t offset, void *buf, size_t len) { return ReadRawGod(baseOffset + offset, buf, len); }
 };
 
 static std::string SanitizeFolderName(const char *raw) {
@@ -1719,7 +1858,7 @@ int PatchGodStorageIcon(const char *hdrPath, GodLogCallback logFn) {
         if (disc->ReadBytes((uint64_t)nxeEntry->sector * SECTOR_SIZE, np, 0x8008)) {
             uint32_t sz1 = RdBE32(np), sz2 = RdBE32(np + 4);
             if (sz1 > 8 && sz1 <= 16384 && sz2 <= 16384 && *(np + 8) == 0x89 && *(np + 9) == 0x50) nxeIconChunk = nxeBuf;
-            if (meta.titleName == 0 && nxeEntry->size >= 0x8208) {
+            if (meta.titleName[0] == 0 && nxeEntry->size >= 0x8208) {
                 std::vector<uint8_t> nxeTail(0x200, 0);
                 if (disc->ReadBytes((uint64_t)nxeEntry->sector * SECTOR_SIZE + 0x8008, &nxeTail.front(), 0x200)) {
                     for (int k = 0; k < 127; ++k) {
@@ -1739,6 +1878,34 @@ int PatchGodStorageIcon(const char *hdrPath, GodLogCallback logFn) {
     }
     bool hasRealTitle = (meta.titleName[0] != 0) || (!liveTitle.empty() && _strnicmp(liveTitle.c_str(), "Xbox_Game", 9) != 0 && _stricmp(liveTitle.c_str(), "Unknown Game") != 0);
     bool hasRealIcon = (!nxeIconChunk.empty() || !meta.pngIcon.empty());
+    if (meta.titleName[0] != 0) {
+        memset(live + 0x411, 0, 0x100);
+        memset(live + 0x1691, 0, 0x80);
+        for (int k = 0; k < 63 && meta.titleName[k]; ++k) {
+            uint16_t ch = (uint16_t)meta.titleName[k];
+            live[0x411 + k * 2] = (uint8_t)(ch >> 8); live[0x411 + k * 2 + 1] = (uint8_t)(ch & 0xFF);
+            live[0x1691 + k * 2] = (uint8_t)(ch >> 8); live[0x1691 + k * 2 + 1] = (uint8_t)(ch & 0xFF);
+        }
+    }
+    if (!nxeIconChunk.empty() && nxeIconChunk.size() <= (0x5712 - 0x1712)) {
+        memcpy(live + 0x1712, &nxeIconChunk.front(), nxeIconChunk.size());
+        if (nxeIconChunk.size() <= (0xB000 - 0x5712)) {
+            memcpy(live + 0x5712, &nxeIconChunk.front(), nxeIconChunk.size());
+        }
+    } else if (!meta.pngIcon.empty() && meta.pngIcon.size() <= 16384) {
+        uint32_t pLen = (uint32_t)meta.pngIcon.size();
+        WriteBE32(live + 0x1712, pLen);
+        WriteBE32(live + 0x1716, pLen);
+        WriteBE32(live + 0x5712, pLen);
+        WriteBE32(live + 0x5716, pLen);
+        memcpy(live + 0x171A, &meta.pngIcon.front(), pLen);
+        memcpy(live + 0x571A, &meta.pngIcon.front(), pLen);
+    }
+    uint8_t hdrHash[20];
+    ComputeSha1(live + 0x344, 0xB000 - 0x344, hdrHash);
+    memcpy(live + 0x32C, hdrHash, 20);
+    HANDLE hOut = CreateFileA(hdrPath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut != INVALID_HANDLE_VALUE) { DWORD hw = 0; WriteFile(hOut, live, 0xB000, &hw, NULL); CloseHandle(hOut); }
     if (!hasRealTitle || !hasRealIcon) {
         if (logFn) logFn("  [NEEDS SAVE DATA] Launch game once to create save data, then re-run Patch!\n");
         std::string gName;

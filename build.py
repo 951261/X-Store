@@ -1,19 +1,39 @@
 import hashlib, os, subprocess, xml.etree.ElementTree as ET
 
+IS_WIN = (os.name == "nt")
 HOME = os.path.expanduser("~")
-XDK = os.path.join(HOME, "xdk-full", "XDK")
-BIN = os.path.join(XDK, "bin", "win32")
-INC = os.path.join(XDK, "include", "xbox")
-LIB = os.path.join(XDK, "lib", "xbox")
+if IS_WIN:
+    DEV_ROOT = os.path.dirname(os.path.abspath(__file__))
+    PARENT_ROOT = os.path.dirname(DEV_ROOT)
+    BIN = os.path.join(PARENT_ROOT, "sdk-compiler")
+    XDK = os.environ.get("XEDK", r"C:\Program Files (x86)\Microsoft Xbox 360 SDK")
+    if not os.path.exists(os.path.join(XDK, "include", "xbox", "xtl.h")):
+        XDK = os.path.join(PARENT_ROOT, "sdk-xdk", "XDK")
+    INC = os.path.join(XDK, "include", "xbox")
+    INC2 = os.path.join(XDK, "TechPreview", "Jul12Compiler", "include", "xbox")
+    LIB = os.path.join(XDK, "lib", "xbox")
+else:
+    XDK = os.path.join(HOME, "xdk-full", "XDK")
+    BIN = os.path.join(XDK, "bin", "win32")
+    INC = os.path.join(XDK, "include", "xbox")
+    INC2 = ""
+    LIB = os.path.join(XDK, "lib", "xbox")
 
 def wpath(p):
+    if IS_WIN:
+        return os.path.abspath(p)
     return "Z:" + os.path.abspath(p).replace("/", "\\")
 
 ENV = os.environ.copy()
-ENV["WINEDEBUG"] = "-all"
-ENV["WINEPREFIX"] = os.path.join(HOME, ".wine32")
-ENV["INCLUDE"] = wpath(INC)
-ENV["LIB"] = wpath(LIB)
+if IS_WIN:
+    ENV["PATH"] = BIN + ";" + ENV.get("PATH", "")
+    ENV["INCLUDE"] = INC + (";" + INC2 if os.path.isdir(INC2) else "")
+    ENV["LIB"] = LIB
+else:
+    ENV["WINEDEBUG"] = "-all"
+    ENV["WINEPREFIX"] = os.path.join(HOME, ".wine32")
+    ENV["INCLUDE"] = wpath(INC)
+    ENV["LIB"] = wpath(LIB)
 
 OUT_DIR = os.path.abspath("Release")
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -40,7 +60,7 @@ def resolve_case(path):
     return path
 
 def run_wine(exe, args):
-    cmd = ["wine", os.path.join(BIN, exe)] + args
+    cmd = ([os.path.join(BIN, exe)] if IS_WIN else ["wine", os.path.join(BIN, exe)]) + args
     res = subprocess.run(cmd, env=ENV)
     if res.returncode != 0:
         raise SystemExit(f"Failed: {' '.join(cmd)}")
@@ -56,8 +76,10 @@ def get_sources(vcxproj):
             file_flags = list()
             for c in e:
                 if c.tag.endswith("CompileAs"):
-                    if c.text == "CompileAsCpp" or rel.endswith("decompress7z.c"): file_flags.append("/TP")
+                    if c.text == "CompileAsCpp": file_flags.append("/TP")
                     elif c.text == "CompileAsC": file_flags.append("/TC")
+            if rel.lower().endswith("decompress7z.c") and "/TP" not in file_flags:
+                file_flags.append("/TP")
             srcs.append((full, file_flags))
     return srcs
 
@@ -123,13 +145,16 @@ libs = [
     wpath(os.path.join(OUT_DIR, "updater.lib")),
 ]
 exe_out = os.path.join(OUT_DIR, "XboxTLS.exe")
+pe_out = os.path.join(OUT_DIR, "XboxTLS.pe")
 xex_out = os.path.join(OUT_DIR, "X-Store.xex")
 run_wine("link.exe", ["/nologo", "/INCREMENTAL:NO", "/DEBUG:NONE", "/OPT:REF", "/OPT:ICF", "/ENTRY:mainCRTStartup", "/SUBSYSTEM:XBOX", f"/OUT:{wpath(exe_out)}"] + main_objs + libs)
+xex_cfg = os.path.join(OUT_DIR, "xex_config.xml")
+with open(xex_cfg, "w") as cf:
+    cf.write(f'<xex><titleid id="0x05AB81F0"/><section name="font" file="{wpath(font_xpr)}" memory="RO"/></xex>\n')
 run_wine("imagexex.exe", [
     "/nologo",
-    "/TITLEID:95126000",
-    f"/SECTION:font={wpath(font_xpr)}",
-    f"/OUT:{wpath(xex_out)}",
-    wpath(exe_out)
+    f"/CONFIG:{wpath(xex_cfg)}",
+    f"/IN:{wpath(pe_out)}",
+    f"/OUT:{wpath(xex_out)}"
 ])
 print(f"SUCCESS! Built {xex_out}")

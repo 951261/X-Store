@@ -274,76 +274,136 @@ static std::string getPathNameIndex(std::string str, const int index)
 	}
 }
 
+#define STAGE_DL_OK_MARKER "game:\\tmp.dl_ok"
+#define STAGE_EXTRACT_OK_MARKER "game:\\tmp.extract_ok"
+
+static bool StageMarkerMatches(const char *markerPath, const std::string &expectedUrl)
+{
+	if (!markerPath || expectedUrl.empty()) return false;
+	FILE *f = fopen(markerPath, "r");
+	if (!f) return false;
+	char buf[1024] = {0};
+	bool ok = (fgets(buf, sizeof(buf), f) != NULL);
+	fclose(f);
+	if (!ok) return false;
+	buf[strcspn(buf, "\r\n")] = '\0';
+	return (strcmp(buf, expectedUrl.c_str()) == 0);
+}
+
+static void WriteStageMarker(const char *markerPath, const std::string &url)
+{
+	FILE *f = fopen(markerPath, "w");
+	if (!f) return;
+	fprintf(f, "%s\n", url.c_str());
+	fflush(f);
+	fclose(f);
+}
+
+static void ClearStageMarkers()
+{
+	remove(STAGE_DL_OK_MARKER);
+	remove(STAGE_EXTRACT_OK_MARKER);
+}
+
 int getGame(std::string URL, const std::string compressedFile, const std::string isoFolder, const std::string outputFolder, const int downloadType, const std::string fileFormat, bool convertToGod = false, const std::string &gameTitle = "", const std::string &godContentRoot = "")
 {
-	        bool skipDownloadAndExtract = false;
-        if (downloadType != XBLA)
-        {
-                char existingIso[MAX_TEXT_LENGTH];
-                if (findFile(isoFolder.c_str(), existingIso, sizeof(existingIso), ".iso.001") == EXIT_SUCCESS ||
-                    findFile(isoFolder.c_str(), existingIso, sizeof(existingIso), ".iso") == EXIT_SUCCESS)
-                {
-                        dprintf("Found existing ISO (%s), skipping download and extraction...\n", existingIso);
-                        skipDownloadAndExtract = true;
-                }
-        }
-
-        if (!skipDownloadAndExtract)
-        {if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+	bool skipDownloadAndExtract = false;
+	bool skipDownloadOnly = false;
+	if (downloadType != XBLA)
 	{
-		log_printf("Note: failed to delete all compressed file parts before beginning download\n");
-	}
-
-	auto headers = constructIAHeaders();
-
-	if(headers.empty()) {
-		dprintf("Failed to construct Internet Archive authentication headers\n");
-		return EXIT_FAILURE;
-	}
-
-	int httpStatus = downloadFileHTTPS(URL, compressedFile, NULL, NULL, true, dprintf, headers, gameTitle.empty() ? NULL : gameTitle.c_str());
-	if (httpStatus == -67) // download canceled
-	{
-		return EXIT_FAILURE;
-	}
-	else if (httpStatus == 401 || httpStatus == 403) {
-		dprintf("\nTo download, you must login to your Internet Archive account. \nPlease select login on the main menu, or update your ArchiveOrgKeys.txt file. If you do not have an account, \nyou can create one for free at https://archive.org/signup/\n");
-		return EXIT_FAILURE;
-	}
-	else if (httpStatus != 200)
-	{
-		// Clear cache, as stale cache can cause errors
-		clearCache();
-		return EXIT_FAILURE;
-	}
-
-	if (customForceMkdir(isoFolder.c_str()) != EXIT_SUCCESS)
-	{
-		dprintf("Warning, failed to create %s \n", isoFolder.c_str());
-	}
-
-	dprintf("Download complete, beginning extraction of %s \n", compressedFile.c_str());
-
-	if(fileFormat == "7Z") {
-		if (decompressSevenZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+		char existingIso[MAX_TEXT_LENGTH];
+		if (StageMarkerMatches(STAGE_EXTRACT_OK_MARKER, URL) &&
+			(findFile(isoFolder.c_str(), existingIso, sizeof(existingIso), ".iso.001") == EXIT_SUCCESS ||
+			 findFile(isoFolder.c_str(), existingIso, sizeof(existingIso), ".iso") == EXIT_SUCCESS))
 		{
+			dprintf("Verified Stage 3 (.extract_ok): Using existing ISO (%s), skipping download & extraction...\n", existingIso);
+			skipDownloadAndExtract = true;
+		}
+	}
+	if (!skipDownloadAndExtract &&
+		StageMarkerMatches(STAGE_DL_OK_MARKER, URL) &&
+		GetFileAttributesA(compressedFile.c_str()) != ((DWORD)-1))
+	{
+		dprintf("Verified Stage 2 (.dl_ok): Using existing archive (%s), skipping download...\n", compressedFile.c_str());
+		skipDownloadOnly = true;
+	}
+
+	if (!skipDownloadAndExtract)
+	{
+		if (!skipDownloadOnly)
+		{
+			ClearStageMarkers();
+			if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+			{
+				log_printf("Note: failed to delete all compressed file parts before beginning download\n");
+			}
+
+			auto headers = constructIAHeaders();
+
+			if(headers.empty()) {
+				dprintf("Failed to construct Internet Archive authentication headers\n");
+				return EXIT_FAILURE;
+			}
+
+			int httpStatus = downloadFileHTTPS(URL, compressedFile, NULL, NULL, true, dprintf, headers, gameTitle.empty() ? NULL : gameTitle.c_str());
+			if (httpStatus == -67) // download canceled
+			{
+				return EXIT_FAILURE;
+			}
+			else if (httpStatus == 401 || httpStatus == 403) {
+				dprintf("\nTo download, you must login to your Internet Archive account. \nPlease select login on the main menu, or update your ArchiveOrgKeys.txt file. If you do not have an account, \nyou can create one for free at https://archive.org/signup/\n");
+				return EXIT_FAILURE;
+			}
+			else if (httpStatus != 200)
+			{
+				// Clear cache, as stale cache can cause errors
+				clearCache();
+				return EXIT_FAILURE;
+			}
+			WriteStageMarker(STAGE_DL_OK_MARKER, URL);
+		}
+
+		// Always clear any partial extraction output before extracting
+		remove(STAGE_EXTRACT_OK_MARKER);
+		if (downloadType != XBLA)
+		{
+			std::string cleanIsoDir = isoFolder;
+			if (!cleanIsoDir.empty() && cleanIsoDir[cleanIsoDir.size() - 1] != '\\') cleanIsoDir += "\\";
+			deleteDirectory(cleanIsoDir.c_str(), cleanIsoDir.size());
+		}
+
+		if (customForceMkdir(isoFolder.c_str()) != EXIT_SUCCESS)
+		{
+			dprintf("Warning, failed to create %s \n", isoFolder.c_str());
+		}
+
+		dprintf("Download verified, beginning extraction of %s \n", compressedFile.c_str());
+
+		if(fileFormat == "7Z") {
+			if (decompressSevenZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+			{
+				return EXIT_FAILURE;
+			}
+		} else if(fileFormat == "ZIP") {
+			if (decompressZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+			{
+				return EXIT_FAILURE;
+			}
+		} else {
+			dprintf("Unrecognised archive format: %s\n", fileFormat.c_str());
 			return EXIT_FAILURE;
 		}
-	} else if(fileFormat == "ZIP") {
-		if (decompressZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+
+		if (downloadType != XBLA)
 		{
-			return EXIT_FAILURE;
+			WriteStageMarker(STAGE_EXTRACT_OK_MARKER, URL);
 		}
-	} else {
-		dprintf("Unrecognised archive format: %s\n", fileFormat.c_str());
-		return EXIT_FAILURE;
-	}
+		remove(STAGE_DL_OK_MARKER);
 
-	if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
-	{
-		dprintf("Warning: failed to delete all compressed file parts after archive extraction\n");
-	}
-
+		if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+		{
+			dprintf("Warning: failed to delete all compressed file parts after archive extraction\n");
+		}
 	}
 
 	if (downloadType == XBLA)
@@ -452,6 +512,7 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 		dprintf("Warning: failed to delete %s after ISO extraction\n", isoFolder.c_str());
 	}
 
+	ClearStageMarkers();
 	dprintf("Processing files Success! Your game has been downloaded and processed!\n");
 
 	return EXIT_SUCCESS;
@@ -823,15 +884,20 @@ int main()
                         if (nextType == LOCAL_TO_GOD) {
                                 _snprintf(resumeStage, sizeof(resumeStage), "Convert local path (%s) to GOD", nextUrl);
                         } else if (nextType != XBLA &&
+                                   StageMarkerMatches(STAGE_EXTRACT_OK_MARKER, std::string(nextUrl)) &&
                                    (findFile("game:\\tmp_output", foundIso, sizeof(foundIso), ".iso.001") == EXIT_SUCCESS ||
                                     findFile("game:\\tmp_output", foundIso, sizeof(foundIso), ".iso") == EXIT_SUCCESS)) {
-                                _snprintf(resumeStage, sizeof(resumeStage), "Use existing ISO (%s) - skip download & extract", foundIso);
+                                _snprintf(resumeStage, sizeof(resumeStage), "Stage 3: Convert verified ISO (%s) - skip download & extract", foundIso);
+                        } else if (StageMarkerMatches(STAGE_DL_OK_MARKER, std::string(nextUrl)) &&
+                                   GetFileAttributesA("game:\\tmp.7z.001") != ((DWORD)-1)) {
+                                _snprintf(resumeStage, sizeof(resumeStage), "Stage 2: Extract verified archive - skip download");
                         } else {
-                                _snprintf(resumeStage, sizeof(resumeStage), "Download archive from Internet Archive & %s", nextIsGod ? "convert to GOD" : "extract");
+                                _snprintf(resumeStage, sizeof(resumeStage), "Stage 1: Download archive from Internet Archive & %s", nextIsGod ? "convert to GOD" : "extract");
                         }
                         if (!PromptResumeStoreQueue(doneCount, gamesData.size(), nextName, nextIsGod, resumeStage))
 			{
 				remove(STORE_QUEUE_FILE);
+				ClearStageMarkers();
 				gamesData.clear();
 				completedItems.clear();
 			}
