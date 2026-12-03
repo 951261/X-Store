@@ -1,4 +1,4 @@
-﻿/*
+/*
  ============================================================================
   XboxTLS - Lightweight TLS 1.2 Client for Xbox 360 using BearSSL
  ============================================================================
@@ -63,17 +63,15 @@
 // Xbox 360-specific socket option required for direct outbound sockets that do
 // not tunnel through Microsoft's service stack.
 #define XBOX_SO_BYPASS_SECURITY 0x5801
-static br_hmac_drbg_context g_drbg;
-
 extern "C" void XeCryptRandom(BYTE* pb, DWORD cb);
 
 
 /*
- * Custom entropy seeder for XboxTLS.
+ * Custom thread-safe entropy seeder for XboxTLS.
  *
- * This function provides entropy to the BearSSL HMAC-DRBG (Deterministic Random Bit Generator)
- * using the Xbox 360's internal XeCryptRandom function. It seeds the global HMAC-DRBG instance
- * `g_drbg` with a 32-byte random seed and sets the context pointer for use in TLS operations.
+ * Injects 32 bytes from XeCryptRandom directly into the caller's BearSSL PRNG
+ * context without touching any shared global DRBG state, so multiple TLS worker
+ * threads can handshake concurrently.
  *
  * Returns:
  *   1 on success (as required by BearSSL API).
@@ -81,8 +79,7 @@ extern "C" void XeCryptRandom(BYTE* pb, DWORD cb);
 static int XboxTLS_CustomSeeder(const br_prng_class **ctx) {
     unsigned char seed[32];
     XeCryptRandom(seed, sizeof(seed));
-    br_hmac_drbg_init(&g_drbg, &br_sha256_vtable, seed, sizeof(seed));
-    *ctx = g_drbg.vtable;
+    (*ctx)->update(ctx, seed, sizeof(seed));
     return 1;
 }
 br_prng_seeder
@@ -114,6 +111,7 @@ struct XboxTLSInternal {
     SOCKET sock;                                 // Underlying socket handle
     br_x509_trust_anchor anchors[MAX_ANCHORS];   // Trust anchor certificates
     int anchor_count;                            // Count of loaded anchors
+    bool untrustedWarned;                        // Suppress repeated untrusted-cert log spam
     unsigned char iobuf[BR_SSL_BUFSIZE_BIDI];    // TLS I/O buffer
 };
 
@@ -189,10 +187,19 @@ static int tls_socket_write(void* ctx, const unsigned char* buf, size_t len) {
 
 static void XboxTLS_SetSocketOptions(SOCKET sock) {
     BOOL opt_true = TRUE;
-    int recvBufferSize = XBOXTLS_RECV_BUFFER_SIZE;
+    DWORD timeoutMs = 15000;
+    bool isWifi = ((XNetGetEthernetLinkStatus() & XNET_ETHERNET_LINK_WIRELESS) != 0);
 
     setsockopt(sock, SOL_SOCKET, XBOX_SO_BYPASS_SECURITY, (PCSTR)&opt_true, sizeof(opt_true));
-    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (PCSTR)&recvBufferSize, sizeof(recvBufferSize));
+    static const int rcvSizesEth[]  = { 256 * 1024, 128 * 1024, 64 * 1024 };
+    static const int rcvSizesWifi[] = { 128 * 1024, 64 * 1024, 32 * 1024 };
+    const int *rcvSizes = isWifi ? rcvSizesWifi : rcvSizesEth;
+    for (int i = 0; i < 3; ++i) {
+        int sz = rcvSizes[i];
+        if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (PCSTR)&sz, sizeof(sz)) == 0) break;
+    }
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (PCSTR)&timeoutMs, sizeof(timeoutMs));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (PCSTR)&timeoutMs, sizeof(timeoutMs));
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (PCSTR)&opt_true, sizeof(opt_true));
 }
 
@@ -208,6 +215,9 @@ static void XboxTLS_UseFastDownloadSuites(br_ssl_client_context* sc) {
 
     br_ssl_engine_set_versions(&sc->eng, BR_TLS12, BR_TLS12);
     br_ssl_engine_set_suites(&sc->eng, suites, sizeof(suites) / sizeof(suites[0]));
+    // Use faster lookup-table AES when a host negotiates AES-GCM/CBC instead of ChaCha20.
+    br_ssl_engine_set_aes_ctr(&sc->eng, &br_aes_big_ctr_vtable);
+    br_ssl_engine_set_aes_cbc(&sc->eng, &br_aes_big_cbcenc_vtable, &br_aes_big_cbcdec_vtable);
 }
 
 
@@ -547,15 +557,20 @@ int XboxTLS_Write(XboxTLSContext* ctx, const void* buf, int len) {
         return -1;
     }
 
-    if (ic->xc.err == BR_ERR_X509_NOT_TRUSTED) {
-        debug_tls("WARNING: TLS certificate chain is not trusted; continuing anyway.");
+    if (ic->xc.err == BR_ERR_X509_NOT_TRUSTED && !ic->untrustedWarned) {
+        ic->untrustedWarned = true;
+        printf("WARNING: TLS certificate chain is not trusted; continuing anyway.\n");
     }
 
     if (writeResult < 0) {
         int err = br_ssl_engine_last_error(&ic->sc.eng);
-        char msg[64];
-        sprintf(msg, "TLS write error code: %d", err);
-        debug_tls(msg);
+        if (err == BR_ERR_IO) {
+            printf("TLS write timeout/IO (code %d)\n", err);
+        } else {
+            char msg[64];
+            sprintf(msg, "TLS write error code: %d", err);
+            debug_tls(msg);
+        }
         return -1;
     }
     printf("Write: br_sslio_write_all OK\n");
@@ -624,9 +639,13 @@ int XboxTLS_Read(XboxTLSContext* ctx, void* buf, int len) {
     int r = br_sslio_read(&ic->ioc, buf, (size_t)len);
     if (r < 0) {
         int err = br_ssl_engine_last_error(&ic->sc.eng);
-        char msg[64];
-        sprintf(msg, "TLS read error code: %d", err);
-        debug_tls(msg);
+        if (err == BR_ERR_IO) {
+            printf("TLS read timeout/IO (code %d)\n", err);
+        } else if (err != 0) {
+            char msg[64];
+            sprintf(msg, "TLS read error code: %d", err);
+            debug_tls(msg);
+        }
     }
 
     return r;

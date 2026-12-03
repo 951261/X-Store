@@ -1,3 +1,4 @@
+#include <vector>
 //--------------------------------------------------------------------------------------
 // AtgConsole.cpp
 //
@@ -286,8 +287,55 @@ VOID Console::Destroy()
 // Name: Render()
 // Desc: Render the console to the screen
 //--------------------------------------------------------------------------------------
+static volatile LONG g_xsSuppressRender = 0;
+static volatile LONG g_xsSharedD3D = 0;
+static CRITICAL_SECTION g_xsD3DCs;
+static BOOL g_xsD3DCsInit = FALSE;
+
+VOID Console::SetSuppressRender( BOOL bSuppress )
+{
+    InterlockedExchange( &g_xsSuppressRender, bSuppress ? 1 : 0 );
+}
+
+VOID Console::SetSharedD3DMode( BOOL bShared )
+{
+    if( !g_xsD3DCsInit ) { InitializeCriticalSection( &g_xsD3DCs ); g_xsD3DCsInit = TRUE; }
+    if( bShared )
+    {
+        EnterCriticalSection( &g_xsD3DCs );
+        if( !g_xsSharedD3D && m_pd3dDevice )
+        {
+            m_pd3dDevice->ReleaseThreadOwnership();
+            InterlockedExchange( &g_xsSharedD3D, 1 );
+        }
+        LeaveCriticalSection( &g_xsD3DCs );
+    }
+    else
+    {
+        EnterCriticalSection( &g_xsD3DCs );
+        if( g_xsSharedD3D && m_pd3dDevice )
+        {
+            InterlockedExchange( &g_xsSharedD3D, 0 );
+            m_pd3dDevice->AcquireThreadOwnership();
+        }
+        LeaveCriticalSection( &g_xsD3DCs );
+    }
+}
+
 VOID Console::Render()
 {
+    if( g_xsSuppressRender )
+        return;
+
+    BOOL locked = FALSE;
+    if( g_xsSharedD3D && g_xsD3DCsInit )
+    {
+        EnterCriticalSection( &g_xsD3DCs );
+        locked = TRUE;
+        if( g_xsSuppressRender ) { LeaveCriticalSection( &g_xsD3DCs ); return; }
+        m_pd3dDevice->AcquireThreadOwnership();
+    }
+
     // Give GPU control back to us
     if( m_bSuspendFlag )
         m_pd3dDevice->Resume();
@@ -307,9 +355,39 @@ VOID Console::Render()
     for( UINT nScreenLine = 0; nScreenLine < m_cScreenHeight; nScreenLine++ )
     {
         D3DCOLOR colLine = ( m_LineColors ? m_LineColors[ nTextLine ] : m_colTextColor );
-        m_Font.DrawText( ( FLOAT )( m_cxSafeAreaOffset ),
-                         ( FLOAT )( m_cySafeAreaOffset + m_fLineHeight * nScreenLine ),
-                         colLine, m_Lines[nTextLine] );
+        FLOAT curX = ( FLOAT )( m_cxSafeAreaOffset );
+        FLOAT curY = ( FLOAT )( m_cySafeAreaOffset + m_fLineHeight * nScreenLine );
+        DWORD curCol = colLine;
+        const WCHAR *p = m_Lines[nTextLine];
+        while( p && *p )
+        {
+            if( *p == 0x81 || *p == 0x82 || *p == 0x83 || *p == 0x84 || *p == 0x85 || *p == 0x8D || *p == 0x8F || *p == 0x90 || *p == 0x9D )
+            {
+                if( *p == 0x81 ) curCol = 0xFF39FF14;      // Bright Xbox Green (A)
+                else if( *p == 0x82 ) curCol = 0xFFFF6A00; // Vibrant Orange
+                else if( *p == 0x83 ) curCol = 0xFF00F5FF; // Electric Cyan
+                else if( *p == 0x84 ) curCol = 0xFFB84DFF; // Vivid Purple
+                else if( *p == 0x85 ) curCol = 0xFFFF4DA6; // Hot Pink
+                else if( *p == 0x8D ) curCol = 0xFFFF2424; // Bold Bright Red (B)
+                else if( *p == 0x8F ) curCol = 0xFF2EA8FF; // Bright Xbox Blue (Highlighted / X)
+                else if( *p == 0x90 ) curCol = 0xFFFFB000; // Bright Amber-Yellow (Y)
+                else curCol = colLine;                     // Reset to line color
+                p++;
+                continue;
+            }
+            WCHAR seg[256];
+            int slen = 0;
+            while( *p && !(*p == 0x81 || *p == 0x82 || *p == 0x83 || *p == 0x84 || *p == 0x85 || *p == 0x8D || *p == 0x8F || *p == 0x90 || *p == 0x9D) && slen < 255 )
+                seg[slen++] = *p++;
+            seg[slen] = 0;
+            if( slen > 0 )
+            {
+                m_Font.DrawText( curX, curY, curCol, seg );
+                FLOAT w = 0.0f, h = 0.0f;
+                m_Font.GetTextExtent( seg, &w, &h );
+                curX += w;
+            }
+        }
 
         nTextLine = ( nTextLine + 1 ) % m_cScreenHeightVirtual;
     }
@@ -321,6 +399,12 @@ VOID Console::Render()
 
     // Take away GPU control so that the Guide can be rendered
     m_pd3dDevice->Suspend();
+
+    if( locked )
+    {
+        m_pd3dDevice->ReleaseThreadOwnership();
+        LeaveCriticalSection( &g_xsD3DCs );
+    }
 }
 
 
@@ -330,6 +414,13 @@ VOID Console::Render()
 //--------------------------------------------------------------------------------------
 VOID Console::Add( CHAR ch )
 {
+    BYTE b = ( BYTE )ch;
+    if( b >= 0x80 && b <= 0x9F )
+    {
+        Add( ( WCHAR )b );
+        return;
+    }
+
     WCHAR wch;
 
     INT ret = MultiByteToWideChar( CP_ACP,        // ANSI code page
@@ -561,5 +652,129 @@ VOID Console::Display( LPCWSTR wstrDisplay )
 	Render();
 }
 
+VOID Console::GetBackBufferSize( UINT* outW, UINT* outH ) const
+{
+    if( outW ) *outW = m_d3dpp.BackBufferWidth ? m_d3dpp.BackBufferWidth : 1280;
+    if( outH ) *outH = m_d3dpp.BackBufferHeight ? m_d3dpp.BackBufferHeight : 720;
+}
+
+VOID Console::GetLatestLine( CHAR* outBuf, UINT outCap ) const
+{
+    if( !outBuf || outCap == 0 ) return;
+    outBuf[0] = '\0';
+    if( !m_Lines || m_cScreenHeightVirtual == 0 ) return;
+
+    UINT maxBack = ( m_cScreenHeightVirtual < 12 ) ? m_cScreenHeightVirtual : 12;
+    for( UINT back = 0; back < maxBack; ++back )
+    {
+        UINT idx = ( m_nCurLine + m_cScreenHeightVirtual - back ) % m_cScreenHeightVirtual;
+        const WCHAR* src = m_Lines[idx];
+        if( !src ) continue;
+        UINT pos = 0;
+        bool hasVisible = false;
+        for( UINT i = 0; i < m_cScreenWidth && src[i] != 0 && pos + 1 < outCap; ++i )
+        {
+            unsigned short ch = ( unsigned short )src[i];
+            if( ch == 0x81 || ch == 0x82 || ch == 0x83 || ch == 0x84 || ch == 0x85 || ch == 0x8D || ch == 0x8F || ch == 0x90 || ch == 0x9D )
+                continue;
+            if( ch >= 32 && ch < 127 )
+            {
+                if( ch > ' ' ) hasVisible = true;
+                outBuf[pos++] = ( CHAR )ch;
+            }
+        }
+        while( pos > 0 && outBuf[pos - 1] == ' ' ) pos--;
+        outBuf[pos] = '\0';
+        if( hasVisible ) return;
+    }
+}
+
+VOID Console::DisplayScreenGlyphs( const ScreenGlyph* glyphs, UINT count, INT renderMode )
+{
+    BOOL locked = FALSE;
+    if( g_xsSharedD3D && g_xsD3DCsInit )
+    {
+        EnterCriticalSection( &g_xsD3DCs );
+        locked = TRUE;
+        m_pd3dDevice->AcquireThreadOwnership();
+    }
+
+    if( m_bSuspendFlag )
+        m_pd3dDevice->Resume();
+
+    RenderBackground( m_colBackColor, m_colBackColor );
+
+    const LONG maxW = ( LONG )( m_d3dpp.BackBufferWidth ? m_d3dpp.BackBufferWidth : 1280 );
+    const LONG maxH = ( LONG )( m_d3dpp.BackBufferHeight ? m_d3dpp.BackBufferHeight : 720 );
+
+    if( renderMode == 1 || renderMode == 2 || renderMode == 3 )
+    {
+        for( UINT i = 0; i < count; ++i )
+        {
+            if( glyphs[i].isOverlay ) continue;
+            unsigned char ch = ( unsigned char )glyphs[i].ch;
+            D3DCOLOR col = glyphs[i].color;
+            if( ch > ' ' && ( col & 0x00FFFFFF ) != 0 )
+            {
+                FLOAT sc = ( glyphs[i].scale > 0.1f ) ? glyphs[i].scale : 1.0f;
+                FLOAT cellW = 15.0f * sc;
+                FLOAT cellH = 26.0f * sc;
+                FLOAT pad = ( renderMode == 2 ) ? 2.5f : 0.0f;
+                D3DRECT rc;
+                rc.x1 = ( LONG )glyphs[i].x;
+                rc.y1 = ( LONG )glyphs[i].y;
+                rc.x2 = ( LONG )( glyphs[i].x + cellW - pad + 0.5f );
+                rc.y2 = ( LONG )( glyphs[i].y + cellH - pad + 0.5f );
+                if( rc.x1 < 0 ) rc.x1 = 0;
+                if( rc.y1 < 0 ) rc.y1 = 0;
+                if( rc.x2 > maxW ) rc.x2 = maxW;
+                if( rc.y2 > maxH ) rc.y2 = maxH;
+                if( rc.x2 <= rc.x1 || rc.y2 <= rc.y1 ) continue;
+
+                D3DCOLOR pixCol = col;
+                if( renderMode == 3 )
+                {
+                    DWORD r = ( ( col >> 16 ) & 0xFF ) * 42 / 100;
+                    DWORD g = ( ( col >> 8 ) & 0xFF ) * 42 / 100;
+                    DWORD b = ( col & 0xFF ) * 42 / 100;
+                    pixCol = 0xFF000000U | ( r << 16 ) | ( g << 8 ) | b;
+                }
+                m_pd3dDevice->Clear( 1, &rc, D3DCLEAR_TARGET, pixCol, 0.0f, 0 );
+            }
+        }
+    }
+
+    m_Font.Begin();
+    for( UINT i = 0; i < count; ++i )
+    {
+        if( ( renderMode == 1 || renderMode == 2 ) && !glyphs[i].isOverlay ) continue;
+        unsigned char ch = ( unsigned char )glyphs[i].ch;
+        D3DCOLOR col = glyphs[i].color;
+        if( ch > ' ' && ( col & 0x00FFFFFF ) != 0 )
+        {
+            FLOAT sc = ( glyphs[i].scale > 0.1f ) ? glyphs[i].scale : 1.0f;
+            m_Font.SetScaleFactors( sc, sc );
+            WCHAR gch[2] = { ( WCHAR )ch, 0 };
+            m_Font.DrawText( glyphs[i].x, glyphs[i].y, col, gch );
+        }
+    }
+
+    m_Font.SetScaleFactors( 1.0f, 1.0f );
+    m_Font.End();
+    m_pd3dDevice->Present( NULL, NULL, NULL, NULL );
+    if( m_bSuspendFlag )
+        m_pd3dDevice->Suspend();
+
+    if( locked )
+    {
+        m_pd3dDevice->ReleaseThreadOwnership();
+        LeaveCriticalSection( &g_xsD3DCs );
+    }
+}
+
 }
 ;  // namespace
+
+
+
+

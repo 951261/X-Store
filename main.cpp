@@ -34,6 +34,15 @@ DESCRIPTION : READ THE FILE NAME (Haha). This is the main file that coordinates 
 #include <string>
 #include "decompressZip.h"
 #include "ia.h"
+#include "iso2god.h"
+#include "store_queue_persist.h"
+#include "saver_engine.h"
+
+extern ATG::Console g_console;
+void ShowXStoreScreensaverMenu()
+{
+	SaverShowSettingsMenu(g_console, "X-Store");
+}
 
 #define SETTINGS_FILE "game:\\settings.txt"
 
@@ -272,66 +281,257 @@ static std::string getPathNameIndex(std::string str, const int index)
 	}
 }
 
-int getGame(std::string URL, const std::string compressedFile, const std::string isoFolder, const std::string outputFolder, const int downloadType, const std::string fileFormat)
+static StoreQueueKind g_activeQueueKind = STORE_QUEUE_NORMAL;
+static char g_activeItemId[16] = "n1";
+
+static void SetActiveItemContext(const char *itemId)
 {
-	// goto skipDownloadAndExtract;
-
-	if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+	if (itemId && itemId[0] != '\0')
 	{
-		log_printf("Note: failed to delete all compressed file parts before beginning download\n");
+		strncpy(g_activeItemId, itemId, sizeof(g_activeItemId) - 1);
+		g_activeItemId[sizeof(g_activeItemId) - 1] = '\0';
 	}
-
-	auto headers = constructIAHeaders();
-
-	if(headers.empty()) {
-		dprintf("Failed to construct Internet Archive authentication headers\n");
-		return EXIT_FAILURE;
-	}
-
-	int httpStatus = downloadFileHTTPS(URL, compressedFile, NULL, NULL, true, dprintf, headers);
-	if (httpStatus == -67) // download canceled
+	else
 	{
-		return EXIT_FAILURE;
+		strcpy(g_activeItemId, (g_activeQueueKind == STORE_QUEUE_PRIORITY) ? "p1" : "n1");
 	}
-	else if (httpStatus == 401 || httpStatus == 403) {
-		dprintf("\nTo download, you must login to your Internet Archive account. \nPlease select login on the main menu, or update your ArchiveOrgKeys.txt file. If you do not have an account, \nyou can create one for free at https://archive.org/signup/\n");
-		return EXIT_FAILURE;
-	}
-	else if (httpStatus != 200)
+	EnsureStoreItemDir(g_activeItemId);
+}
+
+#define STAGE_DL_OK_MARKER      (GetStoreItemDlOkPath(g_activeItemId).c_str())
+#define STAGE_DL_PART_MARKER    (GetStoreItemDlPartPath(g_activeItemId).c_str())
+#define STAGE_EXTRACT_OK_MARKER (GetStoreItemExtractOkPath(g_activeItemId).c_str())
+#define WORK_ARCHIVE_PATH       (GetStoreItemArchivePath(g_activeItemId))
+#define WORK_ARCHIVE_RESUME     (GetStoreItemResumePath(g_activeItemId))
+#define WORK_EXTRACT_DIR        (GetStoreItemExtractDir(g_activeItemId))
+#define ACTIVE_QUEUE_FILE       (GetStoreQueueFilePath(g_activeQueueKind))
+
+static bool g_userCanceledQueue = false;
+
+static void WipeStoreItemTempDir(const char *itemId)
+{
+	if (!itemId || itemId[0] == '\0') return;
+	DeleteSplitFiles(GetStoreItemArchivePath(itemId).c_str());
+	remove(GetStoreItemResumePath(itemId).c_str());
+	remove(GetStoreItemDlOkPath(itemId).c_str());
+	remove(GetStoreItemDlPartPath(itemId).c_str());
+	remove(GetStoreItemExtractOkPath(itemId).c_str());
+	std::string extDir = GetStoreItemExtractDir(itemId) + "\\";
+	deleteDirectory(extDir.c_str(), extDir.size());
+	RemoveDirectoryA(GetStoreItemExtractDir(itemId).c_str());
+	std::string itemDir = GetStoreItemDir(itemId) + "\\";
+	deleteDirectory(itemDir.c_str(), itemDir.size());
+	RemoveDirectoryA(GetStoreItemDir(itemId).c_str());
+}
+
+static unsigned long long GetGameDriveFreeBytes()
+{
+	ULARGE_INTEGER freeBytesAvail, totalBytes, totalFreeBytes;
+	freeBytesAvail.QuadPart = 0;
+	totalBytes.QuadPart = 0;
+	totalFreeBytes.QuadPart = 0;
+	if (!GetDiskFreeSpaceExA("game:\\", &freeBytesAvail, &totalBytes, &totalFreeBytes))
+		return ~0ULL;
+	return (unsigned long long)freeBytesAvail.QuadPart;
+}
+
+static void EnforceRetryTempSpaceGuard()
+{
+	unsigned long long freeBytes = GetGameDriveFreeBytes();
+	if (freeBytes >= STORE_SPACE_GUARD_MIN_BYTES)
+		return;
+
+	std::vector<GameData> retryItems;
+	if (!LoadRetryQueueItems(retryItems))
+		return;
+
+	bool changed = false;
+	for (size_t i = 0; i < retryItems.size() && freeBytes < STORE_SPACE_GUARD_MIN_BYTES; ++i)
 	{
-		// Clear cache, as stale cache can cause errors
-		clearCache();
-		return EXIT_FAILURE;
-	}
-
-	if (customForceMkdir(isoFolder.c_str()) != EXIT_SUCCESS)
-	{
-		dprintf("Warning, failed to create %s \n", isoFolder.c_str());
-	}
-
-	dprintf("Download complete, beginning extraction of %s \n", compressedFile.c_str());
-
-	if(fileFormat == "7Z") {
-		if (decompressSevenZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+		if (retryItems[i].retryStage <= 1)
 		{
+			double freeGb = (double)freeBytes / (1024.0 * 1024.0 * 1024.0);
+			dprintf("[SPACE GUARD] Low free space on game:\\ (%.2f GiB < 10.0 GiB) - purging temp for [%s] %s (promoted to fresh retry)\n",
+					freeGb, retryItems[i].queueItemId, retryItems[i].selectedGameName);
+			WipeStoreItemTempDir(retryItems[i].queueItemId);
+			retryItems[i].retryStage = 2;
+			changed = true;
+			freeBytes = GetGameDriveFreeBytes();
+		}
+	}
+	if (changed)
+		SaveRetryQueueItems(retryItems);
+}
+
+static bool StageMarkerMatches(const char *markerPath, const std::string &expectedUrl)
+{
+	if (!markerPath || expectedUrl.empty()) return false;
+	FILE *f = fopen(markerPath, "r");
+	if (!f) return false;
+	char buf[1024] = {0};
+	bool ok = (fgets(buf, sizeof(buf), f) != NULL);
+	fclose(f);
+	if (!ok) return false;
+	buf[strcspn(buf, "\r\n")] = '\0';
+	return (strcmp(buf, expectedUrl.c_str()) == 0);
+}
+
+static void WriteStageMarker(const char *markerPath, const std::string &url)
+{
+	FILE *f = fopen(markerPath, "w");
+	if (!f) return;
+	fprintf(f, "%s\n", url.c_str());
+	fflush(f);
+	fclose(f);
+}
+
+static void ClearStageMarkers()
+{
+	remove(STAGE_DL_OK_MARKER);
+	remove(STAGE_DL_PART_MARKER);
+	remove(STAGE_EXTRACT_OK_MARKER);
+}
+
+int getGame(std::string URL, const std::string compressedFile, const std::string isoFolder, const std::string outputFolder, const int downloadType, const std::string fileFormat, bool convertToGod = false, const std::string &gameTitle = "", const std::string &godContentRoot = "")
+{
+	bool skipDownloadAndExtract = false;
+	bool skipDownloadOnly = false;
+	if (downloadType != XBLA)
+	{
+		char existingIso[MAX_TEXT_LENGTH];
+		if (StageMarkerMatches(STAGE_EXTRACT_OK_MARKER, URL) &&
+			(findFile(isoFolder.c_str(), existingIso, sizeof(existingIso), ".iso.001") == EXIT_SUCCESS ||
+			 findFile(isoFolder.c_str(), existingIso, sizeof(existingIso), ".iso") == EXIT_SUCCESS))
+		{
+			dprintf("Verified Stage 3 (.extract_ok): Using existing ISO (%s), skipping download & extraction...\n", existingIso);
+			skipDownloadAndExtract = true;
+		}
+	}
+	if (!skipDownloadAndExtract &&
+		StageMarkerMatches(STAGE_DL_OK_MARKER, URL) &&
+		GetFileAttributesA(compressedFile.c_str()) != ((DWORD)-1))
+	{
+		dprintf("Verified Stage 2 (.dl_ok): Using existing archive (%s), skipping download...\n", compressedFile.c_str());
+		skipDownloadOnly = true;
+	}
+
+	if (!skipDownloadAndExtract)
+	{
+		if (!skipDownloadOnly)
+		{
+			bool resumePartial = StageMarkerMatches(STAGE_DL_PART_MARKER, URL) &&
+								 (GetFileAttributesA(compressedFile.c_str()) != ((DWORD)-1)) &&
+								 (GetFileAttributesA((compressedFile + ".resume").c_str()) != ((DWORD)-1));
+			if (resumePartial)
+			{
+				remove(STAGE_DL_OK_MARKER);
+				remove(STAGE_EXTRACT_OK_MARKER);
+				dprintf("Found partial download for this item; attempting mid-download resume...\n");
+			}
+			else
+			{
+				ClearStageMarkers();
+				remove((compressedFile + ".resume").c_str());
+				if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+				{
+					log_printf("Note: failed to delete all compressed file parts before beginning download\n");
+				}
+				WriteStageMarker(STAGE_DL_PART_MARKER, URL);
+			}
+
+			auto headers = constructIAHeaders();
+
+			if(headers.empty()) {
+				dprintf("Failed to construct Internet Archive authentication headers\n");
+				return EXIT_FAILURE;
+			}
+
+			int httpStatus = downloadFileHTTPS(URL, compressedFile, NULL, NULL, true, dprintf, headers, gameTitle.empty() ? NULL : gameTitle.c_str());
+			if (httpStatus == -67) // download canceled
+			{
+				g_userCanceledQueue = true;
+				return EXIT_FAILURE;
+			}
+			else if (httpStatus == 401 || httpStatus == 403) {
+				dprintf("\nTo download, you must login to your Internet Archive account. \nPlease select login on the main menu, or update your ArchiveOrgKeys.txt file. If you do not have an account, \nyou can create one for free at https://archive.org/signup/\n");
+				return EXIT_FAILURE;
+			}
+			else if (httpStatus != 200)
+			{
+				// Clear cache, as stale cache can cause errors
+				clearCache();
+				return EXIT_FAILURE;
+			}
+			WriteStageMarker(STAGE_DL_OK_MARKER, URL);
+			remove(STAGE_DL_PART_MARKER);
+			remove((compressedFile + ".resume").c_str());
+		}
+
+		if (downloadType != XBLA && fileFormat == "ZIP")
+		{
+			dprintf("Download verified, attempting direct %s streaming (no temp ISO)...\n",
+				convertToGod ? "ZIP->GOD" : "ZIP->Folder");
+			int zRc = convertToGod
+				? convertZipToGod(compressedFile.c_str(), godContentRoot.c_str(), gameTitle.c_str())
+				: convertZipToFolder(compressedFile.c_str(), outputFolder.c_str(), gameTitle.c_str());
+			if (zRc == 0)
+			{
+				remove(STAGE_DL_OK_MARKER);
+				if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+				{
+					dprintf("Warning: failed to delete all compressed file parts after direct %s\n",
+						convertToGod ? "ZIP->GOD" : "ZIP->Folder");
+				}
+				dprintf("Processing files \x81" "Success!\x9D" " Your game has been downloaded and processed!\n");
+				return EXIT_SUCCESS;
+			}
+			dprintf("Direct %s did not complete (rc=%d); falling back to standard ZIP extraction + %s...\n",
+				convertToGod ? "ZIP->GOD" : "ZIP->Folder", zRc,
+				convertToGod ? "GOD conversion" : "ISO extraction");
+		}
+
+		// Always clear any partial extraction output before extracting
+		remove(STAGE_EXTRACT_OK_MARKER);
+		if (downloadType != XBLA)
+		{
+			std::string cleanIsoDir = isoFolder;
+			if (!cleanIsoDir.empty() && cleanIsoDir[cleanIsoDir.size() - 1] != '\\') cleanIsoDir += "\\";
+			deleteDirectory(cleanIsoDir.c_str(), cleanIsoDir.size());
+		}
+
+		if (customForceMkdir(isoFolder.c_str()) != EXIT_SUCCESS)
+		{
+			dprintf("Warning, failed to create %s \n", isoFolder.c_str());
+		}
+
+		dprintf("Download verified, beginning extraction of %s \n", compressedFile.c_str());
+
+		if(fileFormat == "7Z") {
+			if (decompressSevenZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+			{
+				return EXIT_FAILURE;
+			}
+		} else if(fileFormat == "ZIP") {
+			if (decompressZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+			{
+				return EXIT_FAILURE;
+			}
+		} else {
+			dprintf("Unrecognised archive format: %s\n", fileFormat.c_str());
 			return EXIT_FAILURE;
 		}
-	} else if(fileFormat == "ZIP") {
-		if (decompressZipFile(compressedFile.c_str(), isoFolder.c_str(), (downloadType == XBLA)) == EXIT_FAILURE)
+
+		if (downloadType != XBLA)
 		{
-			return EXIT_FAILURE;
+			WriteStageMarker(STAGE_EXTRACT_OK_MARKER, URL);
 		}
-	} else {
-		dprintf("Unrecognised archive format: %s\n", fileFormat.c_str());
-		return EXIT_FAILURE;
-	}
+		remove(STAGE_DL_OK_MARKER);
 
-	if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
-	{
-		dprintf("Warning: failed to delete all compressed file parts after archive extraction\n");
+		if (DeleteSplitFiles(compressedFile.c_str()) != EXIT_SUCCESS)
+		{
+			dprintf("Warning: failed to delete all compressed file parts after archive extraction\n");
+		}
 	}
-
-	// skipDownloadAndExtract:
 
 	if (downloadType == XBLA)
 	{
@@ -399,16 +599,25 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 
 	strcat(temp, isoFile);
 
-	deleteDirectory(outputFolder.c_str(), MAX_TEXT_LENGTH); // delete the old folder
-
-	if (customForceMkdir(outputFolder.c_str()) != EXIT_SUCCESS)
+	if (convertToGod && !godContentRoot.empty())
 	{
-		dprintf("Warning! Failed to create %s \n", outputFolder.c_str());
+		if (convertPathToGod(temp, godContentRoot.c_str(), gameTitle.c_str()) != EXIT_SUCCESS)
+			return EXIT_FAILURE;
 	}
-
-	if (extractIso(temp, outputFolder.c_str()) != 0)
+	else
 	{
-		return EXIT_FAILURE;
+		deleteDirectory(outputFolder.c_str(), MAX_TEXT_LENGTH); // delete the old folder
+
+		if (customForceMkdir(outputFolder.c_str()) != EXIT_SUCCESS)
+		{
+			dprintf("Warning! Failed to create %s \n", outputFolder.c_str());
+		}
+
+		if (extractIso(temp, outputFolder.c_str()) != 0)
+		{
+			RemoveDirectoryA(outputFolder.c_str()); // remove if left empty on failure
+			return EXIT_FAILURE;
+		}
 	}
 
 	// if (DeleteSplitFiles(temp) != EXIT_SUCCESS)
@@ -434,6 +643,7 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 		dprintf("Warning: failed to delete %s after ISO extraction\n", isoFolder.c_str());
 	}
 
+	ClearStageMarkers();
 	dprintf("Processing files Success! Your game has been downloaded and processed!\n");
 
 	return EXIT_SUCCESS;
@@ -518,6 +728,7 @@ static int parseSettings(const char *setting, const char *settingsFileBuff, char
 struct Settings getSettings()
 {
 	struct Settings settings;
+        ZeroMemory(&settings, sizeof(settings));
 
 	strcpy(settings.originalXboxPath, " "); // default back to where ever the xex file was launched from
 	strcpy(settings.xbox360Path, " ");		// default back to where ever the xex file was launched from
@@ -708,6 +919,9 @@ int parseGameData(
 	case XBLA:
 		_snprintf(gamesData.outputFolder, sizeof(gamesData.outputFolder), "%s\\%s", settings.xblaPath, gamesData.safeGameFolderName);
 		break;
+        case LOCAL_TO_GOD:
+                break;
+
 
 	default:
 		dprintf("ERROR: Unknown download type: %d \n", gamesData.downloadType);
@@ -731,13 +945,26 @@ int parseGameData(
 
 	int downloadStatus = -1;
 
-	if (gamesData.downloadType == XBLA)
+	if (settings.xblaPath[0] == '\0') strcpy(settings.xblaPath, "Hdd1:\\Content\\0000000000000000");
+        if (gamesData.downloadType == LOCAL_TO_GOD)
 	{
-		downloadStatus = getGame(std::string(gamesData.selectedGameURL), "game:\\tmp.7z.001", gamesData.outputFolder, settings.xblaPath, gamesData.downloadType, std::string(gamesData.fileFormat));
+		downloadStatus = convertPathToGod(gamesData.selectedGameURL, settings.xblaPath, gamesData.selectedGameName);
+		if (downloadStatus == EXIT_SUCCESS && gamesData.deleteSourceAfterGod)
+		{
+			DIR *dCheck = opendir(gamesData.selectedGameURL);
+			if (dCheck) { closedir(dCheck); std::string delDir = std::string(gamesData.selectedGameURL) + "\\"; deleteDirectory(delDir.c_str(), delDir.size()); }
+			else { DeleteSplitFiles(gamesData.selectedGameURL); }
+		}
+	}
+	else if (gamesData.downloadType == XBLA)
+	{
+		SetActiveItemContext(gamesData.queueItemId);
+		downloadStatus = getGame(std::string(gamesData.selectedGameURL), WORK_ARCHIVE_PATH, gamesData.outputFolder, settings.xblaPath, gamesData.downloadType, std::string(gamesData.fileFormat));
 	}
 	else
 	{
-		downloadStatus = getGame(std::string(gamesData.selectedGameURL), "game:\\tmp.7z.001", "game:\\tmp_output", gamesData.outputFolder, gamesData.downloadType, std::string(gamesData.fileFormat));
+		SetActiveItemContext(gamesData.queueItemId);
+		downloadStatus = getGame(std::string(gamesData.selectedGameURL), WORK_ARCHIVE_PATH, WORK_EXTRACT_DIR, gamesData.outputFolder, gamesData.downloadType, std::string(gamesData.fileFormat), gamesData.convertToGod, std::string(gamesData.selectedGameName), std::string(settings.xblaPath));
 	}
 
 	if (downloadStatus == EXIT_SUCCESS)
@@ -748,14 +975,23 @@ int parseGameData(
 	return EXIT_FAILURE;
 }
 
+extern std::vector<std::string> g_storeNeedSaveTitles;
 int main()
 {
 	remove(LOG_FILE_PATH);
 
 	MakeConsole("embed:\\font", CONSOLE_COLOR_BLACK, CONSOLE_COLOR_WHITE);
+	SaverLoadSettings();
 	if (!CheckGameMounted())
 		dprintf("Warning: Some paths may not be mounted\n");
+	EnsureStoreWorkDir(false);
+	// Migrate any legacy root working files into game:\work\ safely
+	if (GetFileAttributesA(STORE_QUEUE_FILE) == ((DWORD)-1) && GetFileAttributesA("game:\\store_queue.txt") != ((DWORD)-1))
+	{
+		MoveFileA("game:\\store_queue.txt", STORE_QUEUE_FILE);
+	}
 
+	bool autoResumeNextQueue = false;
 	while (true)
 	{
 
@@ -764,7 +1000,253 @@ int main()
 		bool allDownloadsSucceeded = true;
 		std::vector<std::string> usedOutputFolders;
 
-		const std::vector<GameData> gamesData = showUI();
+		std::vector<GameData> gamesData;
+		std::vector<bool> completedItems;
+
+		bool openMainMenuToAdd = false;
+		g_activeQueueKind = STORE_QUEUE_NORMAL;
+
+		bool loadedQueue = false;
+		if (LoadSavedStoreQueue(gamesData, completedItems, STORE_QUEUE_PRIORITY))
+		{
+			g_activeQueueKind = STORE_QUEUE_PRIORITY;
+			loadedQueue = true;
+		}
+		else if (LoadSavedStoreQueue(gamesData, completedItems, STORE_QUEUE_NORMAL))
+		{
+			g_activeQueueKind = STORE_QUEUE_NORMAL;
+			loadedQueue = true;
+		}
+		else if (LoadSavedStoreQueue(gamesData, completedItems, STORE_QUEUE_RETRY))
+		{
+			g_activeQueueKind = STORE_QUEUE_RETRY;
+			loadedQueue = true;
+		}
+
+		if (loadedQueue)
+		{
+			size_t doneCount = 0;
+			const char *nextName = "Unknown";
+			const char *nextItemId = "n1";
+			bool nextIsGod = false;
+			int nextType = XBOX_360;
+			const char *nextUrl = "";
+			const char *nextFmt = "";
+			int nextRetryStage = 0;
+			for (size_t idx = 0; idx < completedItems.size(); ++idx)
+			{
+				if (completedItems[idx]) doneCount++;
+				else if (strcmp(nextName, "Unknown") == 0)
+				{
+					nextName = gamesData[idx].selectedGameName;
+					nextItemId = gamesData[idx].queueItemId;
+					nextIsGod = gamesData[idx].convertToGod;
+					nextType = gamesData[idx].downloadType;
+					nextUrl = gamesData[idx].selectedGameURL;
+					nextFmt = gamesData[idx].fileFormat;
+					nextRetryStage = gamesData[idx].retryStage;
+				}
+			}
+
+			SetActiveItemContext(nextItemId);
+			// Auto-migrate any legacy temp files from game:\ or game:\work\ (or game:\work_priority\) into this item's folder
+			{
+				const char *legacyDirs[3] = {
+					(g_activeQueueKind == STORE_QUEUE_PRIORITY) ? STORE_PRIORITY_WORK_DIR : STORE_WORK_DIR,
+					"game:",
+					NULL
+				};
+				for (int ld = 0; legacyDirs[ld] != NULL; ++ld)
+				{
+					std::string base = legacyDirs[ld];
+					std::string legDlOk   = base + "\\tmp.dl_ok";
+					std::string legDlPart = base + "\\tmp.dl_part";
+					std::string legExtOk  = base + "\\tmp.extract_ok";
+					bool matchesUrl = StageMarkerMatches(legExtOk.c_str(), std::string(nextUrl)) ||
+									  StageMarkerMatches(legDlOk.c_str(), std::string(nextUrl)) ||
+									  StageMarkerMatches(legDlPart.c_str(), std::string(nextUrl));
+					if (matchesUrl)
+					{
+						dprintf("Migrating legacy temp files from %s\\ into %s\\...\n", base.c_str(), GetStoreItemDir(nextItemId).c_str());
+						MoveFileA(legDlOk.c_str(), STAGE_DL_OK_MARKER);
+						MoveFileA(legDlPart.c_str(), STAGE_DL_PART_MARKER);
+						MoveFileA(legExtOk.c_str(), STAGE_EXTRACT_OK_MARKER);
+						MoveFileA((base + "\\tmp.7z.001.resume").c_str(), WORK_ARCHIVE_RESUME.c_str());
+						MoveFileA((base + "\\tmp_output").c_str(), WORK_EXTRACT_DIR.c_str());
+						for (int p = 1; p <= 32; ++p)
+						{
+							char oldP[128], newP[160];
+							_snprintf(oldP, sizeof(oldP), "%s\\tmp.7z.%03d", base.c_str(), p);
+							_snprintf(newP, sizeof(newP), "%s\\tmp.7z.%03d", GetStoreItemDir(nextItemId).c_str(), p);
+							if (GetFileAttributesA(oldP) != ((DWORD)-1))
+								MoveFileA(oldP, newP);
+						}
+						break;
+					}
+				}
+			}
+			char resumeStage[MAX_TEXT_LENGTH];
+			char foundIso[MAX_TEXT_LENGTH];
+			if (nextType == LOCAL_TO_GOD)
+			{
+				_snprintf(resumeStage, sizeof(resumeStage), "Convert local path (%s) to GOD", nextUrl);
+			}
+			else if (nextType != XBLA &&
+				StageMarkerMatches(STAGE_EXTRACT_OK_MARKER, std::string(nextUrl)) &&
+				(findFile(WORK_EXTRACT_DIR.c_str(), foundIso, sizeof(foundIso), ".iso.001") == EXIT_SUCCESS ||
+				 findFile(WORK_EXTRACT_DIR.c_str(), foundIso, sizeof(foundIso), ".iso") == EXIT_SUCCESS))
+			{
+				_snprintf(resumeStage, sizeof(resumeStage), "Stage 3: Convert verified ISO (%s) - skip download & extract", foundIso);
+			}
+			else if (StageMarkerMatches(STAGE_DL_OK_MARKER, std::string(nextUrl)) &&
+				GetFileAttributesA(WORK_ARCHIVE_PATH.c_str()) != ((DWORD)-1))
+			{
+				if (nextType != XBLA && _stricmp(nextFmt, "ZIP") == 0)
+					_snprintf(resumeStage, sizeof(resumeStage), "Stage 2: Direct %s from verified ZIP - skip download", nextIsGod ? "ZIP->GOD" : "ZIP->Folder");
+				else
+					_snprintf(resumeStage, sizeof(resumeStage), "Stage 2: Extract verified archive - skip download");
+			}
+			else if (StageMarkerMatches(STAGE_DL_PART_MARKER, std::string(nextUrl)) &&
+				GetFileAttributesA(WORK_ARCHIVE_RESUME.c_str()) != ((DWORD)-1))
+			{
+				if (g_activeQueueKind == STORE_QUEUE_RETRY)
+					_snprintf(resumeStage, sizeof(resumeStage), "Retry %d/2: Resume partial download & %s", nextRetryStage <= 1 ? 1 : 2, nextIsGod ? "convert to GOD" : "extract");
+				else
+					_snprintf(resumeStage, sizeof(resumeStage), "Stage 1: Resume partial download & %s", nextIsGod ? "convert to GOD" : "extract");
+			}
+			else
+			{
+				if (g_activeQueueKind == STORE_QUEUE_RETRY)
+					_snprintf(resumeStage, sizeof(resumeStage), "Retry %d/2: Fresh download & %s", nextRetryStage <= 1 ? 1 : 2, nextIsGod ? "convert to GOD" : "extract");
+				else
+					_snprintf(resumeStage, sizeof(resumeStage), "Stage 1: Download archive from Internet Archive & %s", nextIsGod ? "convert to GOD" : "extract");
+			}
+
+			if (autoResumeNextQueue)
+			{
+				autoResumeNextQueue = false;
+				const char *qName = (g_activeQueueKind == STORE_QUEUE_RETRY) ? "retry" : "primary";
+				dprintf("\nAutomatically starting %s queue (%u/%u done): [%s] %s\n\n",
+					qName, (unsigned int)doneCount, (unsigned int)gamesData.size(), nextItemId, nextName);
+			}
+			else
+			{
+				int resumeChoice = PromptResumeStoreQueue(doneCount, gamesData.size(), nextItemId, nextName, nextIsGod, resumeStage, g_activeQueueKind);
+				if (resumeChoice == STORE_RESUME_CLEAR)
+				{
+					for (size_t ci = 0; ci < gamesData.size(); ++ci)
+					{
+						if (ci >= completedItems.size() || !completedItems[ci])
+							WipeStoreItemTempDir(gamesData[ci].queueItemId);
+					}
+					remove(ACTIVE_QUEUE_FILE);
+					gamesData.clear();
+					completedItems.clear();
+					if (g_activeQueueKind == STORE_QUEUE_PRIORITY || g_activeQueueKind == STORE_QUEUE_NORMAL)
+					{
+						g_activeQueueKind = STORE_QUEUE_NORMAL;
+						continue; // Check next remaining queue (normal or retry)
+					}
+				}
+				else if (resumeChoice == STORE_RESUME_ADD_MORE)
+				{
+					openMainMenuToAdd = true;
+				}
+			}
+		}
+		autoResumeNextQueue = false;
+
+		if (gamesData.empty() || openMainMenuToAdd)
+		{
+			std::vector<GameData> doneGames;
+			std::vector<GameData> pendingGames;
+			for (size_t i = 0; i < gamesData.size(); ++i)
+			{
+				if (i < completedItems.size() && completedItems[i])
+					doneGames.push_back(gamesData[i]);
+				else
+					pendingGames.push_back(gamesData[i]);
+			}
+
+			int prevQueueKind = g_activeQueueKind;
+			bool isDownloadNowPriority = false;
+			std::vector<GameData> queuedNormalFromUi;
+			std::vector<GameData> updatedPending = showUI(pendingGames.empty() ? NULL : &pendingGames, &isDownloadNowPriority, &queuedNormalFromUi);
+			if (!updatedPending.empty())
+			{
+				if (isDownloadNowPriority)
+				{
+					// Preserve any primary-queue items (existing or newly queued in this UI session)
+					if (prevQueueKind != STORE_QUEUE_PRIORITY && (!doneGames.empty() || !queuedNormalFromUi.empty()))
+					{
+						std::vector<GameData> savedNormal;
+						std::vector<bool> savedNormalDone;
+						for (size_t i = 0; i < doneGames.size(); ++i)
+						{
+							savedNormal.push_back(doneGames[i]);
+							savedNormalDone.push_back(true);
+						}
+						for (size_t i = 0; i < queuedNormalFromUi.size(); ++i)
+						{
+							savedNormal.push_back(queuedNormalFromUi[i]);
+							savedNormalDone.push_back(false);
+						}
+						AssignQueueItemIds(savedNormal, STORE_QUEUE_NORMAL);
+						SaveStoreQueueState(savedNormal, savedNormalDone, STORE_QUEUE_NORMAL);
+					}
+
+					// Always route "Download Now" into Priority Queue (appending to any existing unfinished priority items)
+					g_activeQueueKind = STORE_QUEUE_PRIORITY;
+					EnsureStoreWorkDir(true);
+					std::vector<GameData> existingPrio;
+					std::vector<bool> existingPrioDone;
+					std::vector<GameData> mergedPrio;
+					std::vector<bool> mergedPrioDone;
+					if (LoadSavedStoreQueue(existingPrio, existingPrioDone, STORE_QUEUE_PRIORITY))
+					{
+						for (size_t i = 0; i < existingPrio.size(); ++i)
+						{
+							mergedPrio.push_back(existingPrio[i]);
+							mergedPrioDone.push_back(i < existingPrioDone.size() ? existingPrioDone[i] : false);
+						}
+					}
+					for (size_t i = 0; i < updatedPending.size(); ++i)
+					{
+						mergedPrio.push_back(updatedPending[i]);
+						mergedPrioDone.push_back(false);
+					}
+					gamesData = mergedPrio;
+					completedItems = mergedPrioDone;
+					AssignQueueItemIds(gamesData, STORE_QUEUE_PRIORITY);
+					SaveStoreQueueState(gamesData, completedItems, STORE_QUEUE_PRIORITY);
+					dprintf("\n[PRIORITY] Added %u Download Now item(s) to Priority Queue (%u total, p-prefixed temp slots)...\n\n",
+						(unsigned int)updatedPending.size(), (unsigned int)gamesData.size());
+				}
+				else
+				{
+					g_activeQueueKind = STORE_QUEUE_NORMAL;
+					gamesData.clear();
+					completedItems.clear();
+					for (size_t i = 0; i < doneGames.size(); ++i)
+					{
+						gamesData.push_back(doneGames[i]);
+						completedItems.push_back(true);
+					}
+					for (size_t i = 0; i < updatedPending.size(); ++i)
+					{
+						gamesData.push_back(updatedPending[i]);
+						completedItems.push_back(false);
+					}
+					AssignQueueItemIds(gamesData, STORE_QUEUE_NORMAL);
+					SaveStoreQueueState(gamesData, completedItems, STORE_QUEUE_NORMAL);
+				}
+			}
+			else if (openMainMenuToAdd)
+			{
+				// User backed out of main menu without starting: keep saved queue stored and return to resume prompt
+				continue;
+			}
+		}
 
 		if (gamesData.size() <= 0)
 		{
@@ -772,23 +1254,201 @@ int main()
 			goto exitFailed;
 		}
 
-		for (std::vector<GameData>::const_iterator game = gamesData.begin(); game != gamesData.end(); ++game)
+		// =========================================================================
+		// RETRY QUEUE EXECUTION (runs after Priority & Normal queues finish)
+		// =========================================================================
+		if (g_activeQueueKind == STORE_QUEUE_RETRY)
 		{
-			dprintf("Downloading %s\n", game->selectedGameName);
-			int status = parseGameData(*game, usedOutputFolders);
-
-			if (status != EXIT_SUCCESS)
+			std::vector<GameData> retryItems;
+			for (size_t i = 0; i < gamesData.size(); ++i)
 			{
-				allDownloadsSucceeded = false;
-				break;
+				if (i >= completedItems.size() || !completedItems[i])
+					retryItems.push_back(gamesData[i]);
+			}
+			SaveRetryQueueItems(retryItems);
+
+			std::vector<std::string> permanentFailures;
+			int retrySucceededCount = 0;
+
+			SaverStartQueueMonitor(g_console);
+			while (!retryItems.empty())
+			{
+				EnforceRetryTempSpaceGuard();
+				// Reload in case space guard promoted any item to fresh retry
+				LoadRetryQueueItems(retryItems);
+				if (retryItems.empty()) break;
+
+				GameData item = retryItems[0];
+				if (item.retryStage < 1) item.retryStage = 1;
+				g_userCanceledQueue = false;
+
+				if (item.retryStage == 1)
+				{
+					dprintf("\n[RETRY 1/2 - RESUME] [%s] Processing %s (%u item(s) in retry queue)\n",
+						item.queueItemId, item.selectedGameName, (unsigned int)retryItems.size());
+				}
+				else
+				{
+					dprintf("\n[RETRY 2/2 - FRESH] [%s] Processing %s (%u item(s) in retry queue)\n",
+						item.queueItemId, item.selectedGameName, (unsigned int)retryItems.size());
+				}
+
+				int status = parseGameData(item, usedOutputFolders);
+
+				if (status == EXIT_SUCCESS)
+				{
+					FlashConsoleBackground(CONSOLE_COLOR_GREEN, 1000);
+					WipeStoreItemTempDir(item.queueItemId);
+					retryItems.erase(retryItems.begin());
+					retrySucceededCount++;
+					SaveRetryQueueItems(retryItems);
+				}
+				else if (g_userCanceledQueue)
+				{
+					// User canceled: do NOT count as error, keep item and its temp folder intact
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+					allDownloadsSucceeded = false;
+					SaveRetryQueueItems(retryItems);
+					break;
+				}
+				else if (item.retryStage == 1)
+				{
+					// Retry 1 failed: delete temp data, promote to fresh retry (stage 2), move to BACK of retry queue
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+					dprintf("\n[RETRY 1/2 FAILED] [%s] %s\n", item.queueItemId, item.selectedGameName);
+					dprintf("[RETRY] Clearing temp folder & moving to back of retry queue for final fresh attempt...\n\n");
+					WipeStoreItemTempDir(item.queueItemId);
+					item.retryStage = 2;
+					retryItems.erase(retryItems.begin());
+					retryItems.push_back(item);
+					SaveRetryQueueItems(retryItems);
+				}
+				else
+				{
+					// Retry 2 (final fresh attempt) failed: wipe temp & permanently log failure
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+					allDownloadsSucceeded = false;
+					dprintf("\n[PERMANENT FAILURE] [%s] %s\n", item.queueItemId, item.selectedGameName);
+					dprintf("[PERMANENT FAILURE] Failed initial pass, resume retry, and fresh retry. Logged to %s\n\n", STORE_FAILED_LOG_FILE);
+					WipeStoreItemTempDir(item.queueItemId);
+					LogPermanentQueueFailure(item, "Failed initial pass, resume retry (1/2), and fresh retry (2/2)");
+					permanentFailures.push_back(std::string("[") + item.queueItemId + "] " + item.selectedGameName);
+					retryItems.erase(retryItems.begin());
+					SaveRetryQueueItems(retryItems);
+				}
+			}
+			SaverStopQueueMonitor(g_console);
+
+			if (!g_userCanceledQueue)
+			{
+				if (permanentFailures.empty())
+				{
+					dprintf("\n=== Retry Queue Complete! (%d Recovered) ===\n\n", retrySucceededCount);
+					return EXIT_SUCCESS;
+				}
+				else
+				{
+					dprintf("\n=== Retry Queue Finished With %u Permanent Failure(s) (%d Recovered) ===\n",
+						(unsigned int)permanentFailures.size(), retrySucceededCount);
+					for (size_t fi = 0; fi < permanentFailures.size(); ++fi)
+					{
+						dprintf("  [PERMANENT FAIL] %s\n", permanentFailures[fi].c_str());
+					}
+					dprintf("  Full failure log: %s\n\n", STORE_FAILED_LOG_FILE);
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+				}
+			}
+		}
+		else
+		{
+			// =========================================================================
+			// PRIORITY OR NORMAL QUEUE EXECUTION
+			// =========================================================================
+			AssignQueueItemIds(gamesData, g_activeQueueKind);
+			SaveStoreQueueState(gamesData, completedItems, g_activeQueueKind);
+
+			std::vector<std::string> movedToRetryItems;
+			int succeededCount = 0;
+
+			SaverStartQueueMonitor(g_console);
+			for (size_t idx = 0; idx < gamesData.size(); ++idx)
+			{
+				if (completedItems[idx]) continue;
+				EnforceRetryTempSpaceGuard();
+				g_userCanceledQueue = false;
+				dprintf("[%s | %u/%u] Processing %s\n",
+					gamesData[idx].queueItemId, (unsigned int)(idx + 1), (unsigned int)gamesData.size(), gamesData[idx].selectedGameName);
+				int status = parseGameData(gamesData[idx], usedOutputFolders);
+
+				if (status == EXIT_SUCCESS)
+				{
+					FlashConsoleBackground(CONSOLE_COLOR_GREEN, 1000);
+					WipeStoreItemTempDir(gamesData[idx].queueItemId);
+					completedItems[idx] = true;
+					succeededCount++;
+					SaveStoreQueueState(gamesData, completedItems, g_activeQueueKind);
+				}
+				else if (g_userCanceledQueue)
+				{
+					// User cancel is NOT an error: preserve temp folder and leave item pending in current queue
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+					allDownloadsSucceeded = false;
+					break;
+				}
+				else
+				{
+					// Genuine error: preserve this item's temp folder and transfer to Retry Queue (Stage 1 = resume)
+					FlashConsoleBackground(CONSOLE_COLOR_RED, 1000);
+					allDownloadsSucceeded = false;
+					dprintf("\n[QUEUE ERROR] Item [%s] (%u/%u) failed: %s\n",
+						gamesData[idx].queueItemId, (unsigned int)(idx + 1), (unsigned int)gamesData.size(), gamesData[idx].selectedGameName);
+					dprintf("[QUEUE ERROR] Preserving temp folder & transferring to Retry Queue (will retry after main queues)...\n\n");
+					movedToRetryItems.push_back(std::string("[") + gamesData[idx].queueItemId + "] " + gamesData[idx].selectedGameName);
+					AppendToRetryQueue(gamesData[idx], 1);
+					completedItems[idx] = true;
+					SaveStoreQueueState(gamesData, completedItems, g_activeQueueKind);
+					EnforceRetryTempSpaceGuard();
+				}
+			}
+			SaverStopQueueMonitor(g_console);
+
+			if (!g_userCanceledQueue)
+			{
+				remove(ACTIVE_QUEUE_FILE);
+				if (!movedToRetryItems.empty())
+				{
+					dprintf("\n=== Queue Pass Finished (%d Succeeded, %u Queued For Retry) ===\n",
+						succeededCount, (unsigned int)movedToRetryItems.size());
+					for (size_t fi = 0; fi < movedToRetryItems.size(); ++fi)
+					{
+						dprintf("  [RETRY QUEUED] %s\n", movedToRetryItems[fi].c_str());
+					}
+					dprintf("\n");
+				}
+
+				if (g_activeQueueKind == STORE_QUEUE_PRIORITY && GetFileAttributesA(STORE_QUEUE_FILE) != ((DWORD)-1))
+				{
+					dprintf("Priority queue finished; automatically resuming primary queue...\n\n");
+					g_activeQueueKind = STORE_QUEUE_NORMAL;
+					autoResumeNextQueue = true;
+					continue;
+				}
+				if (GetFileAttributesA(STORE_RETRY_QUEUE_FILE) != ((DWORD)-1))
+				{
+					dprintf("Main queues finished; automatically starting Retry Queue...\n\n");
+					g_activeQueueKind = STORE_QUEUE_RETRY;
+					autoResumeNextQueue = true;
+					continue;
+				}
+				if (allDownloadsSucceeded)
+				{
+					return EXIT_SUCCESS;
+				}
 			}
 		}
 
-		if (allDownloadsSucceeded)
-			return EXIT_SUCCESS;
-
 	exitFailed:
-		dprintf("Something went wrong! Press Y to search again, or B to exit\n");
+		dprintf("\x8D" "Something went wrong!\x9D" " \x90" "Press Y to search again\x9D" ", or \x8D" "B to exit\x9D" "\n");
 
 		XINPUT_STATE state;
 		ZeroMemory(&state, sizeof(state));
@@ -822,3 +1482,4 @@ int main()
 
 	return EXIT_FAILURE;
 }
+
