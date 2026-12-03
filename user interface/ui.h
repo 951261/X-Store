@@ -134,6 +134,8 @@ struct GameData
     char fileFormat[MAX_TEXT_LENGTH];
     bool convertToGod;
     bool deleteSourceAfterGod;
+    char queueItemId[16];
+    int retryStage;
 };
 
 DWORD OpenKeyboardToString(

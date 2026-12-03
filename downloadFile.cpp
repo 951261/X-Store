@@ -2535,18 +2535,72 @@ int downloadFileHTTPS(const std::string URL, const std::string fileName, char *d
             }
             int probeLen = 0;
             int probeHdrEnd = -1;
-            while (probeHdrEnd < 0 && probeLen < (16 * 1024))
+            int probeStatus = 0;
+            bool probeReadyToRead = true;
+            const int maxProbeAttempts = 5;
+            for (int probeAttempt = 1; probeAttempt <= maxProbeAttempts; ++probeAttempt)
             {
-                int pr = XboxTLS_Read(&ctx, probeBuf + probeLen, (16 * 1024) - probeLen);
-                if (pr <= 0)
+                probeLen = 0;
+                probeHdrEnd = -1;
+                probeStatus = 0;
+                if (probeReadyToRead)
+                {
+                    while (probeHdrEnd < 0 && probeLen < (16 * 1024))
+                    {
+                        int pr = XboxTLS_Read(&ctx, probeBuf + probeLen, (16 * 1024) - probeLen);
+                        if (pr <= 0)
+                            break;
+                        probeLen += pr;
+                        probeHdrEnd = FindHeaderEnd(probeBuf, probeLen);
+                    }
+                }
+
+                if (probeHdrEnd > 0)
+                    probeStatus = (int)parseStatus(probeBuf, (size_t)probeHdrEnd);
+
+                bool transientProbeErr = (probeHdrEnd <= 0) ||
+                                         (probeStatus == 408 || probeStatus == 429 ||
+                                          probeStatus == 500 || probeStatus == 502 ||
+                                          probeStatus == 503 || probeStatus == 504);
+
+                if (!transientProbeErr || probeAttempt >= maxProbeAttempts)
                     break;
-                probeLen += pr;
-                probeHdrEnd = FindHeaderEnd(probeBuf, probeLen);
+
+                int waitMs = (probeStatus == 429 || probeStatus == 503) ? 6000 : (probeAttempt * 2000);
+                if (waitMs > 10000) waitMs = 10000;
+                printFunction("Transient HTTP %d on probe (attempt %d/%d) - retrying in %ds...\n",
+                              probeStatus, probeAttempt, maxProbeAttempts, waitMs / 1000);
+
+                XboxTLS_Free(&ctx);
+                memset(&ctx, 0, sizeof(ctx));
+                probeReadyToRead = false;
+                Sleep(waitMs);
+
+                if (!XboxTLS_CreateContext(&ctx, domain) ||
+                    addTrustAnchors(&ctx) != EXIT_SUCCESS ||
+                    !XboxTLS_Connect(&ctx, ip, domain, 443))
+                {
+                    printFunction("Probe reconnect failed (attempt %d/%d)\n", probeAttempt + 1, maxProbeAttempts);
+                    clearDnsCache();
+                    continue;
+                }
+                if (XboxTLS_Write(&ctx, request.c_str(), requestLen) < 0)
+                {
+                    printFunction("Probe resend failed (attempt %d/%d)\n", probeAttempt + 1, maxProbeAttempts);
+                    continue;
+                }
+                probeReadyToRead = true;
+            }
+
+            if (!probeReadyToRead && probeHdrEnd <= 0)
+            {
+                free(probeBuf);
+                ERROR("Failed to reconnect for HTTPS probe");
+                goto downloadFailed;
             }
 
             if (probeHdrEnd > 0)
             {
-                int probeStatus = (int)parseStatus(probeBuf, (size_t)probeHdrEnd);
                 unsigned long long rStart = 0, rEnd = 0, rTotal = 0;
                 if (probeStatus == 206 &&
                     ParseContentRangeHeader(probeBuf, probeHdrEnd, &rStart, &rEnd, &rTotal) &&

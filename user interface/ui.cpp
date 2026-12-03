@@ -904,6 +904,7 @@ main_UI_loop_start:
         if (downloadType == LOCAL_TO_GOD)
         {
             GameData localGame;
+            ZeroMemory(&localGame, sizeof(localGame));
             if (ShowLocalGodBrowser(localGame))
             {
                 gamesInfo.push_back(localGame);

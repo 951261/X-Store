@@ -19,6 +19,8 @@
 #include <string>
 #include <algorithm>
 #include "iso2god.h"
+#include "SplitFile.h"
+#include "miniz/miniz.h"
 #ifndef INVALID_FILE_ATTRIBUTES
 #define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
 #endif
@@ -1683,7 +1685,50 @@ class GodDiscStream : public DiscStream {
     }
 public:
     GodDiscStream() : totalDataBytes(0), baseOffset(0), partDataBlocks(DATA_BLOCKS_PER_PART), cachedPart(0xFFFFFFFF), cachedHandle(INVALID_HANDLE_VALUE) {}
-    ~GodDiscStream() { if (cachedHandle != INVALID_HANDLE_VALUE) CloseHandle(cachedHandle); }
+    ~GodDiscStream() { Close(); }
+    void Close() {
+        if (cachedHandle != INVALID_HANDLE_VALUE) { CloseHandle(cachedHandle); cachedHandle = INVALID_HANDLE_VALUE; }
+        cachedPart = 0xFFFFFFFF;
+    }
+    bool OpenDataDir(const char *dirPath) {
+        Close();
+        if (!dirPath || !*dirPath) return false;
+        dataDir = dirPath;
+        uint64_t total = 0;
+        partDataBlocks = DATA_BLOCKS_PER_PART;
+        for (uint32_t p = 0; p < 64; ++p) {
+            std::vector<char> pb(512, 0);
+            _snprintf(&pb.front(), 512, "%s\\Data%04u", dataDir.c_str(), p);
+            HANDLE ph = CreateFileA(&pb.front(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (ph == INVALID_HANDLE_VALUE) break;
+            LARGE_INTEGER pSz;
+            BOOL okSz = GetFileSizeEx(ph, &pSz);
+            CloseHandle(ph);
+            if (!okSz || pSz.QuadPart <= (LONGLONG)BLOCK_SIZE) break;
+            uint64_t physBlocks = (uint64_t)pSz.QuadPart / BLOCK_SIZE;
+            if (p == 0 && physBlocks >= 41821ULL) partDataBlocks = 204ULL * 204ULL;
+            if (physBlocks <= 2ULL) break;
+            uint64_t remBlocks = physBlocks - 1ULL;
+            uint64_t subTables = (remBlocks + BLOCKS_PER_SUBTABLE) / (BLOCKS_PER_SUBTABLE + 1ULL);
+            uint64_t dataBlocks = (remBlocks > subTables) ? (remBlocks - subTables) : 0;
+            if (dataBlocks > partDataBlocks) dataBlocks = partDataBlocks;
+            total += dataBlocks * BLOCK_SIZE;
+        }
+        if (total == 0) return false;
+        totalDataBytes = total;
+        baseOffset = 0;
+        const uint64_t offsets[4] = { 0ULL, 0x2080000ULL, 0xFD90000ULL, 0x18300000ULL };
+        char magic[20] = {0};
+        for (size_t i = 0; i < 4; ++i) {
+            if (totalDataBytes > offsets[i] + 32 * SECTOR_SIZE + 20) {
+                if (ReadRawGod(offsets[i] + 32 * SECTOR_SIZE, magic, 20) && memcmp(magic, "MICROSOFT*XBOX*MEDIA", 20) == 0) {
+                    baseOffset = offsets[i];
+                    break;
+                }
+            }
+        }
+        return true;
+    }
     bool Open(const char *hdrPath) {
         HANDLE h = CreateFileA(hdrPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h == INVALID_HANDLE_VALUE) return false;
@@ -1954,4 +1999,1020 @@ std::vector<std::string> g_storeNeedSaveTitles;
 IDirect3DDevice9 *g_pSharedD3DDevice = NULL;
 extern "C" void dprintf(const char *fmt, ...);
 int convertPathToGod(const char *s, const char *c, const char *f) { if (!s || !c) return 1; std::string d = c; size_t col = d.find(':'); if (col != std::string::npos) d = d.substr(0, col + 1) + "\\"; int rc = ConvertUniversal(s, d.c_str(), OUT_MODE_GOD, "GAMES", "XGAMES", "ISOS", f, dprintf); if (rc == 2) g_storeNeedSaveTitles.push_back(f && *f ? f : s); return (rc == 0 || rc == 2) ? 0 : 1; }
+
+// ============================================================================
+// Direct Single-Pass Streaming ZIP -> GOD (skips extracting 7.3 GiB temp ISO)
+// ============================================================================
+static void DeleteDirTreeRecursive(const std::string &dirPath) {
+    if (dirPath.empty()) return;
+    std::string pattern = dirPath + "\\*";
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            std::string full = dirPath + "\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteDirTreeRecursive(full);
+            } else {
+                DeleteFileA(full.c_str());
+            }
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryA(dirPath.c_str());
+}
+
+static size_t ZipGodSplitRead(void *opaque, mz_uint64 fileOfs, void *buf, size_t n) {
+    SplitFile *sf = (SplitFile *)opaque;
+    if (!sf || !buf || n == 0) return 0;
+    return sf->readAt((unsigned __int64)fileOfs, buf, n);
+}
+
+struct ZipToGodStreamState {
+    std::string stageDataDir;
+    std::string dispName;
+    GodLogCallback logFn;
+
+    uint64_t isoCursor;
+    uint64_t isoTotalSize;
+    bool partitionFound;
+    uint64_t partitionOffset;
+    uint64_t partBytesFed;
+    bool ioError;
+
+    uint64_t candOffsets[4];
+    bool candChecked[4];
+    uint8_t candMagic[4][20];
+    uint8_t *sec0to31; // 65536 bytes
+
+    uint8_t *blockBuf; // BLOCKS_PER_SUBTABLE * BLOCK_SIZE
+    uint8_t *masterTbl; // BLOCK_SIZE
+    uint8_t *subTbls; // SUBTABLES_PER_PART * BLOCK_SIZE
+    size_t blockBufUsed;
+
+    HANDLE hPart;
+    uint32_t curPart;
+    uint32_t curSubIdx;
+    uint64_t blocksInCurPart;
+    uint64_t totalStreamedBlocks;
+    std::vector<uint8_t> allMhts;
+    DWORD lastTick;
+
+    ZipToGodStreamState()
+        : logFn(NULL), isoCursor(0), isoTotalSize(0), partitionFound(false), partitionOffset(0),
+          partBytesFed(0), ioError(false), sec0to31(NULL), blockBuf(NULL), masterTbl(NULL),
+          subTbls(NULL), blockBufUsed(0), hPart(INVALID_HANDLE_VALUE), curPart(0), curSubIdx(0),
+          blocksInCurPart(0), totalStreamedBlocks(0), lastTick(0) {
+        candOffsets[0] = 0ULL;
+        candOffsets[1] = 0x02080000ULL;
+        candOffsets[2] = 0x0FD90000ULL;
+        candOffsets[3] = 0x18300000ULL;
+        memset(candChecked, 0, sizeof(candChecked));
+        memset(candMagic, 0, sizeof(candMagic));
+    }
+
+    bool Init() {
+        sec0to31 = (uint8_t *)calloc(1, 65536);
+        blockBuf = (uint8_t *)malloc((size_t)(BLOCKS_PER_SUBTABLE * BLOCK_SIZE));
+        masterTbl = (uint8_t *)malloc((size_t)BLOCK_SIZE);
+        subTbls = (uint8_t *)malloc((size_t)(SUBTABLES_PER_PART * BLOCK_SIZE));
+        lastTick = GetTickCount();
+        return (sec0to31 && blockBuf && masterTbl && subTbls);
+    }
+
+    void Cleanup() {
+        if (hPart != INVALID_HANDLE_VALUE) { CloseHandle(hPart); hPart = INVALID_HANDLE_VALUE; }
+        if (sec0to31) { free(sec0to31); sec0to31 = NULL; }
+        if (blockBuf) { free(blockBuf); blockBuf = NULL; }
+        if (masterTbl) { free(masterTbl); masterTbl = NULL; }
+        if (subTbls) { free(subTbls); subTbls = NULL; }
+    }
+
+    bool OpenNextPart() {
+        char partPath[512];
+        _snprintf(partPath, sizeof(partPath), "%s\\Data%04u", stageDataDir.c_str(), curPart);
+        hPart = CreateFileA(partPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hPart == INVALID_HANDLE_VALUE) { ioError = true; return false; }
+        memset(masterTbl, 0, (size_t)BLOCK_SIZE);
+        memset(subTbls, 0, (size_t)(SUBTABLES_PER_PART * BLOCK_SIZE));
+        DWORD wHdr = 0;
+        if (!WriteFile(hPart, masterTbl, (DWORD)BLOCK_SIZE, &wHdr, NULL) || wHdr != (DWORD)BLOCK_SIZE) {
+            ioError = true;
+            return false;
+        }
+        curSubIdx = 0;
+        blocksInCurPart = 0;
+        return true;
+    }
+
+    bool FinalizeCurrentPart() {
+        if (hPart == INVALID_HANDLE_VALUE) return true;
+        memset(masterTbl, 0, (size_t)BLOCK_SIZE);
+        for (uint32_t s = 0; s < curSubIdx; ++s) {
+            ComputeSha1(subTbls + ((size_t)s * (size_t)BLOCK_SIZE), (size_t)BLOCK_SIZE, masterTbl + ((size_t)s * 20));
+        }
+        size_t oldSz = allMhts.size();
+        allMhts.resize(oldSz + (size_t)BLOCK_SIZE);
+        memcpy(&allMhts[oldSz], masterTbl, (size_t)BLOCK_SIZE);
+
+        LARGE_INTEGER li;
+        li.QuadPart = 0;
+        SetFilePointerEx(hPart, li, NULL, FILE_BEGIN);
+        DWORD w1 = 0;
+        if (!WriteFile(hPart, masterTbl, (DWORD)BLOCK_SIZE, &w1, NULL) || w1 != (DWORD)BLOCK_SIZE) {
+            ioError = true;
+            CloseHandle(hPart);
+            hPart = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        CloseHandle(hPart);
+        hPart = INVALID_HANDLE_VALUE;
+        curPart++;
+        curSubIdx = 0;
+        blocksInCurPart = 0;
+        return true;
+    }
+
+    bool FlushSubtable(bool isFinal) {
+        if (blockBufUsed > 0) {
+            uint32_t chunkBlocks = (uint32_t)((blockBufUsed + BLOCK_SIZE - 1) / BLOCK_SIZE);
+            size_t chunkBytes = (size_t)chunkBlocks * (size_t)BLOCK_SIZE;
+            if (chunkBytes > blockBufUsed) {
+                memset(blockBuf + blockBufUsed, 0, chunkBytes - blockBufUsed);
+            }
+            if (hPart == INVALID_HANDLE_VALUE && !OpenNextPart()) return false;
+
+            uint8_t *subBase = subTbls + ((size_t)curSubIdx * (size_t)BLOCK_SIZE);
+            memset(subBase, 0, (size_t)BLOCK_SIZE);
+            for (uint32_t eb = 0; eb < chunkBlocks; ++eb) {
+                ComputeSha1(blockBuf + ((size_t)eb * (size_t)BLOCK_SIZE), (size_t)BLOCK_SIZE, subBase + ((size_t)eb * 20));
+            }
+            DWORD wSub = 0, wDat = 0;
+            if (!WriteFile(hPart, subBase, (DWORD)BLOCK_SIZE, &wSub, NULL) || wSub != (DWORD)BLOCK_SIZE ||
+                !WriteFile(hPart, blockBuf, (DWORD)chunkBytes, &wDat, NULL) || wDat != (DWORD)chunkBytes) {
+                ioError = true;
+                return false;
+            }
+            curSubIdx++;
+            blocksInCurPart += chunkBlocks;
+            totalStreamedBlocks += chunkBlocks;
+            blockBufUsed = 0;
+
+            DWORD now = GetTickCount();
+            if (logFn && (now - lastTick >= 750 || isFinal)) {
+                lastTick = now;
+                uint64_t expectedPart = (isoTotalSize > partitionOffset) ? (isoTotalSize - partitionOffset) : partBytesFed;
+                unsigned int pct = expectedPart > 0 ? (unsigned int)((partBytesFed * 100ULL) / expectedPart) : 100;
+                if (pct > 100) pct = 100;
+                logFn("ZIP->GOD [%s]: %u%% (%.1f / %.1f MB) [Part %u]\n",
+                      dispName.c_str(), pct, partBytesFed / (1024.0 * 1024.0), expectedPart / (1024.0 * 1024.0), curPart + 1);
+            }
+
+            if (curSubIdx >= SUBTABLES_PER_PART) {
+                if (!FinalizeCurrentPart()) return false;
+            }
+        }
+        if (isFinal && hPart != INVALID_HANDLE_VALUE) {
+            if (!FinalizeCurrentPart()) return false;
+        }
+        return true;
+    }
+
+    bool FeedPartitionBytes(const uint8_t *data, size_t len) {
+        const size_t maxBuf = (size_t)(BLOCKS_PER_SUBTABLE * BLOCK_SIZE);
+        size_t off = 0;
+        while (off < len) {
+            size_t take = len - off;
+            if (take > maxBuf - blockBufUsed) take = maxBuf - blockBufUsed;
+            memcpy(blockBuf + blockBufUsed, data + off, take);
+            blockBufUsed += take;
+            off += take;
+            partBytesFed += take;
+            if (blockBufUsed == maxBuf) {
+                if (!FlushSubtable(false)) return false;
+            }
+        }
+        return true;
+    }
+};
+
+static size_t ZipToGodWriteCallback(void *opaque, mz_uint64 fileOfs, const void *buf, size_t n) {
+    ZipToGodStreamState *st = (ZipToGodStreamState *)opaque;
+    if (!st || st->ioError) return 0;
+    const uint8_t *src = (const uint8_t *)buf;
+    uint64_t chunkStart = (uint64_t)fileOfs;
+    uint64_t chunkEnd = chunkStart + (uint64_t)n;
+
+    if (!st->partitionFound) {
+        for (int i = 0; i < 4; ++i) {
+            if (st->candChecked[i]) continue;
+            uint64_t cOff = st->candOffsets[i];
+            uint64_t sEnd = cOff + 65536ULL;
+            uint64_t mStart = sEnd;
+            uint64_t mEnd = mStart + 20ULL;
+
+            // Capture sectors 0..31 for this candidate offset
+            if (chunkStart < sEnd && chunkEnd > cOff) {
+                uint64_t ovStart = (chunkStart > cOff) ? chunkStart : cOff;
+                uint64_t ovEnd = (chunkEnd < sEnd) ? chunkEnd : sEnd;
+                memcpy(st->sec0to31 + (size_t)(ovStart - cOff), src + (size_t)(ovStart - chunkStart), (size_t)(ovEnd - ovStart));
+            }
+            // Capture 20-byte XISO magic at sector 32
+            if (chunkStart < mEnd && chunkEnd > mStart) {
+                uint64_t ovStart = (chunkStart > mStart) ? chunkStart : mStart;
+                uint64_t ovEnd = (chunkEnd < mEnd) ? chunkEnd : mEnd;
+                memcpy(st->candMagic[i] + (size_t)(ovStart - mStart), src + (size_t)(ovStart - chunkStart), (size_t)(ovEnd - ovStart));
+            }
+            if (chunkEnd >= mEnd) {
+                st->candChecked[i] = true;
+                if (memcmp(st->candMagic[i], "MICROSOFT*XBOX*MEDIA", 20) == 0) {
+                    st->partitionFound = true;
+                    st->partitionOffset = cOff;
+                    if (st->logFn) st->logFn("  Direct ZIP->GOD: Detected XISO partition at 0x%I64X (skipping temp ISO!)\n", cOff);
+                    if (!st->FeedPartitionBytes(st->sec0to31, 65536)) return 0;
+                    // Feed everything from mStart onward that lies inside this chunk (or already passed in candMagic)
+                    if (chunkStart <= mStart) {
+                        size_t sliceOff = (size_t)(mStart - chunkStart);
+                        if (!st->FeedPartitionBytes(src + sliceOff, n - sliceOff)) return 0;
+                    } else {
+                        // mStart was in a previous chunk; feed bytes of candMagic before chunkStart, then all of src
+                        size_t prevMagicBytes = (size_t)(chunkStart - mStart);
+                        if (prevMagicBytes > 0 && !st->FeedPartitionBytes(st->candMagic[i], prevMagicBytes)) return 0;
+                        if (!st->FeedPartitionBytes(src, n)) return 0;
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        if (!st->FeedPartitionBytes(src, n)) return 0;
+    }
+
+    st->isoCursor = chunkEnd;
+    return n;
+}
+
+static int ConvertZipDirectToGod(const char *zipFirstPartPath, const char *contentRoot, const char *fallbackTitle, GodLogCallback logFn) {
+    if (!zipFirstPartPath || !contentRoot) return 2;
+
+    SplitFile input;
+    if (!input.openRead(zipFirstPartPath)) {
+        if (logFn) logFn("  Direct ZIP->GOD: Failed to open split ZIP (%s), falling back...\n", zipFirstPartPath);
+        return 2;
+    }
+
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    zip.m_pRead = ZipGodSplitRead;
+    zip.m_pIO_opaque = &input;
+    if (!mz_zip_reader_init(&zip, (mz_uint64)input.size(), 0)) {
+        input.close();
+        return 2;
+    }
+
+    mz_uint count = mz_zip_reader_get_num_files(&zip);
+    int isoEntryIdx = -1;
+    int isoCount = 0;
+    mz_zip_archive_file_stat isoStat;
+    memset(&isoStat, 0, sizeof(isoStat));
+
+    for (mz_uint i = 0; i < count; ++i) {
+        if (mz_zip_reader_is_file_a_directory(&zip, i)) continue;
+        mz_zip_archive_file_stat st;
+        if (!mz_zip_reader_file_stat(&zip, i, &st)) continue;
+        size_t nlen = strlen(st.m_filename);
+        if (nlen > 4 && _stricmp(st.m_filename + nlen - 4, ".iso") == 0) {
+            isoCount++;
+            isoEntryIdx = (int)i;
+            isoStat = st;
+        }
+    }
+
+    if (isoCount != 1 || isoEntryIdx < 0 || isoStat.m_uncomp_size < 64ULL * SECTOR_SIZE || isoStat.m_is_encrypted) {
+        mz_zip_reader_end(&zip);
+        input.close();
+        return 2; // Not a single unencrypted ISO in ZIP -> fallback to standard extract
+    }
+
+    std::string cleanRoot = contentRoot;
+    while (!cleanRoot.empty() && (cleanRoot[cleanRoot.size() - 1] == '\\' || cleanRoot[cleanRoot.size() - 1] == '/'))
+        cleanRoot.resize(cleanRoot.size() - 1);
+    std::string stageDataDir = cleanRoot + "\\_zipgod_stage.data";
+    DeleteDirTreeRecursive(stageDataDir);
+    ForceCreateDirectoryTree(stageDataDir.c_str());
+
+    ZipToGodStreamState streamState;
+    streamState.stageDataDir = stageDataDir;
+    streamState.dispName = (fallbackTitle && *fallbackTitle) ? fallbackTitle : isoStat.m_filename;
+    streamState.logFn = logFn;
+    streamState.isoTotalSize = (uint64_t)isoStat.m_uncomp_size;
+    if (!streamState.Init()) {
+        mz_zip_reader_end(&zip);
+        input.close();
+        DeleteDirTreeRecursive(stageDataDir);
+        return 1;
+    }
+
+    if (logFn) logFn("Direct ZIP->GOD streaming: %s (%.1f MB ISO)\n", isoStat.m_filename, (double)isoStat.m_uncomp_size / (1024.0 * 1024.0));
+
+    bool okExtract = mz_zip_reader_extract_to_callback(&zip, (mz_uint)isoEntryIdx, ZipToGodWriteCallback, &streamState, 0) != 0;
+    mz_zip_reader_end(&zip);
+    input.close();
+
+    if (okExtract && streamState.partitionFound && !streamState.ioError) {
+        okExtract = streamState.FlushSubtable(true);
+    }
+
+    bool foundPart = streamState.partitionFound;
+    bool hadIoErr = streamState.ioError;
+    uint32_t streamedParts = streamState.curPart;
+    uint64_t streamedBlocks = streamState.totalStreamedBlocks;
+    uint64_t rawPartBytes = streamState.partBytesFed;
+    std::vector<uint8_t> allMhts = streamState.allMhts;
+    streamState.Cleanup();
+
+    if (!foundPart) {
+        if (logFn) logFn("  Direct ZIP->GOD: Standard XISO header not detected; falling back to standard extraction...\n");
+        DeleteDirTreeRecursive(stageDataDir);
+        return 2;
+    }
+    if (!okExtract || hadIoErr || streamedParts == 0 || streamedBlocks == 0) {
+        if (logFn) logFn("  Direct ZIP->GOD: Stream write failed.\n");
+        DeleteDirTreeRecursive(stageDataDir);
+        return 1;
+    }
+
+    // Open the freshly streamed Data0000..Data00xx via GodDiscStream to parse metadata & trim unused tail!
+    if (logFn) logFn("  Reading XISO root directory & executable metadata from streamed GOD...\n");
+    GodDiscStream *disc = new GodDiscStream();
+    if (!disc->OpenDataDir(stageDataDir.c_str())) {
+        delete disc;
+        DeleteDirTreeRecursive(stageDataDir);
+        return 1;
+    }
+
+    uint8_t sec32[2048];
+    if (!disc->ReadBytes(32 * SECTOR_SIZE, sec32, sizeof(sec32)) || memcmp(sec32, "MICROSOFT*XBOX*MEDIA", 20) != 0) {
+        delete disc;
+        DeleteDirTreeRecursive(stageDataDir);
+        return 2;
+    }
+    uint32_t rootSector = Swap32(*(uint32_t *)(sec32 + 20));
+    uint32_t rootSize = Swap32(*(uint32_t *)(sec32 + 24));
+    std::vector<XisoDirEntry> rootEntries;
+    ListXisoDirectory(disc, rootSector, rootSize, rootEntries);
+
+    bool isXbe = false;
+    const XisoDirEntry *execEntry = NULL;
+    const XisoDirEntry *contentEntry = NULL;
+    for (size_t i = 0; i < rootEntries.size(); ++i) {
+        if (!rootEntries[i].isDir && _stricmp(rootEntries[i].name.c_str(), "default.xex") == 0) { execEntry = &rootEntries[i]; isXbe = false; }
+        else if (!rootEntries[i].isDir && _stricmp(rootEntries[i].name.c_str(), "default.xbe") == 0 && !execEntry) { execEntry = &rootEntries[i]; isXbe = true; }
+        else if (rootEntries[i].isDir && _stricmp(rootEntries[i].name.c_str(), "Content") == 0) { contentEntry = &rootEntries[i]; }
+    }
+
+    if (contentEntry) {
+        std::vector<XisoDirEntry> sub;
+        ListXisoDirectory(disc, contentEntry->sector, contentEntry->size, sub);
+        for (size_t i = 0; i < sub.size(); ++i) {
+            if (sub[i].isDir && strcmp(sub[i].name.c_str(), "0000000000000000") == 0) {
+                if (logFn) logFn("Detected DLC/Install Content folder! Extracting packages...\n");
+                if (!ExtractXisoTree(disc, sub[i].sector, sub[i].size, cleanRoot, logFn)) {
+                    delete disc;
+                    DeleteDirTreeRecursive(stageDataDir);
+                    return 1;
+                }
+                std::vector<XisoDirEntry> pkgCheck;
+                ListXisoDirectory(disc, sub[i].sector, sub[i].size, pkgCheck);
+                if (!pkgCheck.empty() && SumNonContentBytes(disc, rootSector, rootSize, true) < 150ULL * 1024ULL * 1024ULL) {
+                    if (logFn) logFn("Install/DLC disc complete (no standalone GOD required).\n");
+                    delete disc;
+                    DeleteDirTreeRecursive(stageDataDir);
+                    return 0;
+                }
+            }
+        }
+    }
+
+    XisoDirEntry fallbackXbe;
+    if (!execEntry) {
+        std::vector<std::pair<uint32_t, uint32_t> > dirQueue;
+        dirQueue.push_back(std::make_pair(rootSector, rootSize));
+        uint32_t bestXbeSz = 0;
+        for (size_t qIdx = 0; qIdx < dirQueue.size() && qIdx < 64; ++qIdx) {
+            std::vector<XisoDirEntry> curList;
+            ListXisoDirectory(disc, dirQueue[qIdx].first, dirQueue[qIdx].second, curList);
+            for (size_t i = 0; i < curList.size(); ++i) {
+                if (curList[i].isDir) {
+                    dirQueue.push_back(std::make_pair(curList[i].sector, curList[i].size));
+                } else {
+                    size_t nlen = curList[i].name.size();
+                    if (nlen > 4 && _strnicmp(curList[i].name.c_str() + nlen - 4, ".xbe", 4) == 0) {
+                        if (!execEntry || _stricmp(curList[i].name.c_str(), "default.xbe") == 0 || curList[i].size > bestXbeSz) {
+                            fallbackXbe = curList[i];
+                            execEntry = &fallbackXbe;
+                            isXbe = true;
+                            bestXbeSz = curList[i].size;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<uint8_t> nxeIconChunk;
+    for (size_t i = 0; i < rootEntries.size(); ++i) {
+        if (!rootEntries[i].isDir && _stricmp(rootEntries[i].name.c_str(), "nxeart") == 0 && rootEntries[i].size >= 0x971A) {
+            nxeIconChunk.resize(0x971A - 0x1712);
+            if (!disc->ReadBytes((uint64_t)rootEntries[i].sector * SECTOR_SIZE + 0x1712, &nxeIconChunk.front(), nxeIconChunk.size())) {
+                nxeIconChunk.clear();
+            }
+            break;
+        }
+    }
+
+    GameMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    if (!execEntry || !(isXbe ? ParseXbeMetadata(disc, execEntry->sector, execEntry->size, meta) : ParseXexMetadata(disc, execEntry->sector, execEntry->size, meta))) {
+        if (!execEntry) {
+            delete disc;
+            DeleteDirTreeRecursive(stageDataDir);
+            if (logFn) logFn("\x8D" "Error:\x9D" " Neither default.xex nor default.xbe found\n");
+            return 1;
+        }
+        ExtractIconFromDiscAssets(disc, rootSector, rootSize, nxeIconChunk, meta.pngIcon);
+        meta.titleId = 0x584807D1;
+        meta.discNum = 1;
+        meta.totalDiscs = 1;
+        if (logFn) logFn("Note: Using fallback executable metadata\n");
+    }
+
+    uint64_t usedBytes = ComputeUsedXisoBytes(disc, rootSector, rootSize, rawPartBytes);
+    delete disc; // Close all Data00xx read handles before truncating/deleting/renaming!
+
+    // Trim unused trailing padding blocks & parts so GOD container matches exact Iso2God partial-trim size
+    uint64_t totalBlocks = (usedBytes + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (totalBlocks == 0) totalBlocks = 1;
+    if (totalBlocks > streamedBlocks) totalBlocks = streamedBlocks;
+    uint32_t partCount = (uint32_t)((totalBlocks + DATA_BLOCKS_PER_PART - 1) / DATA_BLOCKS_PER_PART);
+    if (partCount == 0) partCount = 1;
+    if (partCount > streamedParts) partCount = streamedParts;
+
+    for (uint32_t dp = partCount; dp < streamedParts; ++dp) {
+        char delPath[512];
+        _snprintf(delPath, sizeof(delPath), "%s\\Data%04u", stageDataDir.c_str(), dp);
+        DeleteFileA(delPath);
+    }
+
+    if (totalBlocks < streamedBlocks) {
+        uint32_t lastPart = partCount - 1;
+        uint64_t blocksInLastPart = totalBlocks - (uint64_t)lastPart * DATA_BLOCKS_PER_PART;
+        uint32_t subsInLastPart = (uint32_t)((blocksInLastPart + BLOCKS_PER_SUBTABLE - 1) / BLOCKS_PER_SUBTABLE);
+        uint32_t lastSubIdx = subsInLastPart - 1;
+        uint32_t blocksInLastSub = (uint32_t)(blocksInLastPart - (uint64_t)lastSubIdx * BLOCKS_PER_SUBTABLE);
+
+        char lastPath[512];
+        _snprintf(lastPath, sizeof(lastPath), "%s\\Data%04u", stageDataDir.c_str(), lastPart);
+        HANDLE hLast = CreateFileA(lastPath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hLast == INVALID_HANDLE_VALUE) {
+            DeleteDirTreeRecursive(stageDataDir);
+            return 1;
+        }
+
+        // Zero out truncated block hashes in the final subtable if it's partial
+        if (blocksInLastSub < BLOCKS_PER_SUBTABLE) {
+            uint64_t subHdrPhys = (1ULL + (uint64_t)lastSubIdx * (1ULL + BLOCKS_PER_SUBTABLE)) * BLOCK_SIZE;
+            uint8_t subBlk[4096];
+            LARGE_INTEGER li;
+            li.QuadPart = (LONGLONG)subHdrPhys;
+            SetFilePointerEx(hLast, li, NULL, FILE_BEGIN);
+            DWORD rb = 0, wb = 0;
+            if (ReadFile(hLast, subBlk, 4096, &rb, NULL) && rb == 4096) {
+                memset(subBlk + (size_t)blocksInLastSub * 20, 0, 4096 - (size_t)blocksInLastSub * 20);
+                SetFilePointerEx(hLast, li, NULL, FILE_BEGIN);
+                WriteFile(hLast, subBlk, 4096, &wb, NULL);
+            }
+        }
+
+        // Truncate Data%04u to exact trimmed length
+        uint64_t newFileLen = (1ULL + (uint64_t)subsInLastPart + blocksInLastPart) * BLOCK_SIZE;
+        LARGE_INTEGER liEnd;
+        liEnd.QuadPart = (LONGLONG)newFileLen;
+        SetFilePointerEx(hLast, liEnd, NULL, FILE_BEGIN);
+        SetEndOfFile(hLast);
+
+        // Recompute master hash table for lastPart from its kept subtables
+        uint8_t newMht[4096];
+        memset(newMht, 0, sizeof(newMht));
+        uint8_t tmpSub[4096];
+        for (uint32_t s = 0; s < subsInLastPart; ++s) {
+            uint64_t subPhys = (1ULL + (uint64_t)s * (1ULL + BLOCKS_PER_SUBTABLE)) * BLOCK_SIZE;
+            LARGE_INTEGER liSub;
+            liSub.QuadPart = (LONGLONG)subPhys;
+            SetFilePointerEx(hLast, liSub, NULL, FILE_BEGIN);
+            DWORD rb = 0;
+            if (ReadFile(hLast, tmpSub, 4096, &rb, NULL) && rb == 4096) {
+                ComputeSha1(tmpSub, 4096, newMht + (size_t)s * 20);
+            }
+        }
+        memcpy(&allMhts[(size_t)lastPart * (size_t)BLOCK_SIZE], newMht, (size_t)BLOCK_SIZE);
+        LARGE_INTEGER liZero;
+        liZero.QuadPart = 0;
+        SetFilePointerEx(hLast, liZero, NULL, FILE_BEGIN);
+        DWORD wMht = 0;
+        WriteFile(hLast, newMht, 4096, &wMht, NULL);
+        CloseHandle(hLast);
+
+        if (logFn && streamedParts > partCount) {
+            logFn("  Trimmed unused padding: %u -> %u parts (%.1f MB)\n",
+                  streamedParts, partCount, (double)(totalBlocks * BLOCK_SIZE) / (1024.0 * 1024.0));
+        }
+    }
+
+    // Compute exact totalContainerBytes and backward-chain master hash tables
+    uint64_t totalContainerBytes = 0;
+    for (uint32_t p = 0; p < partCount; ++p) {
+        uint64_t pStart = (uint64_t)p * DATA_BLOCKS_PER_PART;
+        uint64_t bHere = std::min<uint64_t>(DATA_BLOCKS_PER_PART, totalBlocks - pStart);
+        uint32_t sHere = (uint32_t)((bHere + BLOCKS_PER_SUBTABLE - 1) / BLOCKS_PER_SUBTABLE);
+        totalContainerBytes += (1ULL + sHere + bHere) * BLOCK_SIZE;
+    }
+
+    uint8_t nextMhtSha1[20];
+    memset(nextMhtSha1, 0, sizeof(nextMhtSha1));
+    for (int p = (int)partCount - 1; p >= 0; --p) {
+        uint8_t *mhtPtr = &allMhts[(size_t)p * (size_t)BLOCK_SIZE];
+        if (p + 1 < (int)partCount) {
+            memcpy(mhtPtr + 203 * 20, nextMhtSha1, 20);
+            char partPath[512];
+            _snprintf(partPath, sizeof(partPath), "%s\\Data%04d", stageDataDir.c_str(), p);
+            HANDLE hUpd = CreateFileA(partPath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hUpd != INVALID_HANDLE_VALUE) {
+                DWORD wUpd = 0;
+                WriteFile(hUpd, mhtPtr, (DWORD)BLOCK_SIZE, &wUpd, NULL);
+                CloseHandle(hUpd);
+            }
+        }
+        ComputeSha1(mhtPtr, (size_t)BLOCK_SIZE, nextMhtSha1);
+    }
+    uint8_t topHash[20];
+    memcpy(topHash, nextMhtSha1, 20);
+
+    // Clean title name (same logic as ConvertUniversal)
+    std::vector<wchar_t> cleanWV(128, 0);
+    wchar_t *cleanW = &cleanWV.front();
+    int cwIdx = 0;
+    for (int i = 0; i < 127 && meta.titleName[i]; ++i) {
+        wchar_t wc = meta.titleName[i];
+        if (wc == 0x2122 || wc == 0x00AE || wc == 0x00A9) continue;
+        cleanW[cwIdx++] = (wc >= 32 && wc < 0xD800) ? wc : L' ';
+    }
+    while (cwIdx > 0 && cleanW[cwIdx - 1] == L' ') cleanW[--cwIdx] = 0;
+    if (cwIdx == 0 && fallbackTitle) {
+        std::string fb = fallbackTitle;
+        size_t cut = fb.find_first_of("([.");
+        if (cut != std::string::npos) fb = fb.substr(0, cut);
+        while (!fb.empty() && (fb[fb.size() - 1] == ' ' || fb[fb.size() - 1] == ',')) fb.resize(fb.size() - 1);
+        if (fb.size() > 5 && _stricmp(fb.c_str() + fb.size() - 5, ", The") == 0) {
+            fb = "The " + fb.substr(0, fb.size() - 5);
+        } else if (fb.size() > 4 && _stricmp(fb.c_str() + fb.size() - 4, " The") == 0) {
+            fb = "The " + fb.substr(0, fb.size() - 4);
+        }
+        for (size_t i = 0; i < 127 && i < fb.size(); ++i) cleanW[cwIdx++] = (wchar_t)(unsigned char)fb[i];
+    }
+    if (cwIdx == 0) wcscpy(cleanW, L"Xbox Game");
+    memcpy(meta.titleName, cleanW, 128 * sizeof(wchar_t));
+
+    char tidHex[16] = {0}, midHex[40] = {0}, dispTitle[128] = {0};
+    for (int ti = 0; ti < 127 && meta.titleName[ti]; ++ti) dispTitle[ti] = (meta.titleName[ti] >= 32 && meta.titleName[ti] < 127) ? (char)meta.titleName[ti] : ' ';
+    if (!dispTitle[0]) strncpy(dispTitle, "Xbox Game", 127);
+    _snprintf(tidHex, sizeof(tidHex), "%08X", meta.titleId);
+    for (int mi = 0; mi < 16; ++mi) _snprintf(midHex + mi * 2, 3, "%02X", meta.mediaId[mi]);
+
+    char godDir[512], dataDir[512], hdrPath[512];
+    _snprintf(godDir, sizeof(godDir), "%s\\%s\\%s", cleanRoot.c_str(), tidHex, isXbe ? "00005000" : "00007000");
+    _snprintf(dataDir, sizeof(dataDir), "%s\\%s.data", godDir, midHex);
+    _snprintf(hdrPath, sizeof(hdrPath), "%s\\%s", godDir, midHex);
+
+    if (logFn) logFn("Title: %s [%s] | Parts: %u\n", dispTitle, tidHex, partCount);
+    ForceCreateDirectoryTree(godDir);
+    DeleteDirTreeRecursive(dataDir);
+    if (!MoveFileA(stageDataDir.c_str(), dataDir)) {
+        if (logFn) logFn("  Error: Failed to move staged GOD folder into %s\n", dataDir);
+        DeleteDirTreeRecursive(stageDataDir);
+        return 1;
+    }
+
+    // Write LIVE header (0xB000 bytes)
+    uint8_t *live = (uint8_t *)calloc(1, 0xB000);
+    if (!live) return 1;
+    memcpy(live, "LIVE", 4);
+    for (int bOff = 0x04; bOff < 0x104; bOff += 32) memcpy(live + bOff, "ByromWasHereUnlockingYourGODGame", 32);
+    live[0x237] = 0x01; live[0x23B] = 0x01; memset(live + 0x23C, 0xFF, 8); live[0x247] = 0x01;
+    memset(live + 0x22C, 0xFF, 8);
+
+    WriteBE32(live + 0x340, 0x0000AD0E);
+    WriteBE32(live + 0x344, isXbe ? 0x00005000 : 0x00007000);
+    WriteBE32(live + 0x348, 0x00000002);
+    WriteBE64(live + 0x34C, 0ULL);
+    uint32_t mId32 = *(uint32_t *)meta.mediaId;
+    WriteBE32(live + 0x354, isXbe ? 0U : (mId32 ? mId32 : meta.titleId));
+    WriteBE32(live + 0x360, meta.titleId);
+    *(live + 0x364) = 0x00;
+    *(live + 0x365) = 0x00;
+    *(live + 0x366) = meta.discNum > 0 ? meta.discNum : 1;
+    *(live + 0x367) = meta.totalDiscs > 0 ? meta.totalDiscs : 1;
+
+    *(live + 0x379) = 0x24;
+    *(live + 0x37A) = 0x05;
+    *(live + 0x37B) = 0x05;
+    *(live + 0x37C) = 0x11;
+    memcpy(live + 0x37D, topHash, 20);
+    *(live + 0x391) = 0x00;
+    *(live + 0x392) = (uint8_t)((totalBlocks >> 16) & 0xFF);
+    *(live + 0x393) = (uint8_t)((totalBlocks >> 8) & 0xFF);
+    *(live + 0x394) = (uint8_t)(totalBlocks & 0xFF);
+
+    WriteBE32(live + 0x39D, partCount);
+    WriteBE64(live + 0x3A1, totalContainerBytes);
+    WriteBE32(live + 0x3A9, 0x00000001);
+
+    if (meta.titleName[0] != 0) {
+        memset(live + 0x411, 0, 0x900);
+        memset(live + 0x1691, 0, 0x80);
+        for (int k = 0; k < 63 && meta.titleName[k]; ++k) {
+            uint16_t ch = (uint16_t)meta.titleName[k];
+            live[0x411 + k * 2] = (uint8_t)(ch >> 8); live[0x411 + k * 2 + 1] = (uint8_t)(ch & 0xFF);
+            live[0x1691 + k * 2] = (uint8_t)(ch >> 8); live[0x1691 + k * 2 + 1] = (uint8_t)(ch & 0xFF);
+        }
+    }
+    if (!nxeIconChunk.empty()) {
+        memcpy(live + 0x1712, &nxeIconChunk.front(), nxeIconChunk.size());
+    } else if (!meta.pngIcon.empty() && meta.pngIcon.size() <= 16384) {
+        uint32_t pLen = (uint32_t)meta.pngIcon.size();
+        WriteBE32(live + 0x1712, pLen);
+        WriteBE32(live + 0x1716, pLen);
+        WriteBE32(live + 0x5712, pLen);
+        WriteBE32(live + 0x5716, pLen);
+        memcpy(live + 0x171A, &meta.pngIcon.front(), pLen);
+        memcpy(live + 0x571A, &meta.pngIcon.front(), pLen);
+    }
+
+    uint8_t hdrHash[20];
+    ComputeSha1(live + 0x344, 0xB000 - 0x344, hdrHash);
+    memcpy(live + 0x32C, hdrHash, 20);
+
+    HANDLE hHdr = CreateFileA(hdrPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hHdr == INVALID_HANDLE_VALUE) { free(live); return 1; }
+    DWORD hw = 0;
+    WriteFile(hHdr, live, 0xB000, &hw, NULL);
+    CloseHandle(hHdr);
+    free(live);
+
+    if (logFn) logFn("GOD Ready (Direct ZIP->GOD): %s\n", hdrPath);
+    return 0;
+}
+
+int convertZipToGod(const char *zipFirstPartPath, const char *contentRoot, const char *fallbackTitleName) {
+    if (!zipFirstPartPath || !contentRoot) return 2;
+    std::string d = contentRoot;
+    size_t col = d.find(':');
+    if (col != std::string::npos) d = d.substr(0, col + 1) + "\\Content\\0000000000000000";
+    return ConvertZipDirectToGod(zipFirstPartPath, d.c_str(), fallbackTitleName, dprintf);
+}
+
+// ============================================================================
+// Direct Single-Pass Streaming ZIP -> Extracted Folder (XEX/XBE mode)
+// ============================================================================
+static bool ParseXisoDirectoryBuffer(const uint8_t *table, uint32_t dirSize, std::vector<XisoDirEntry> &outEntries) {
+    if (!table || dirSize == 0 || dirSize > 16 * 1024 * 1024) return false;
+    std::vector<uint8_t> visited(dirSize / 4 + 2, 0);
+    std::vector<uint32_t> stack;
+    stack.push_back(0);
+    while (!stack.empty()) {
+        uint32_t off = stack.back();
+        stack.pop_back();
+        if (off == 0xFFFF * 4 || off + 14 > dirSize || visited[off / 4]) continue;
+        visited[off / 4] = 1;
+
+        uint16_t left = Swap16(*(const uint16_t *)&table[off]);
+        uint16_t right = Swap16(*(const uint16_t *)&table[off + 2]);
+        uint32_t sec = Swap32(*(const uint32_t *)&table[off + 4]);
+        uint32_t sz = Swap32(*(const uint32_t *)&table[off + 8]);
+        uint8_t attr = table[off + 12];
+        uint8_t nlen = table[off + 13];
+        if (off + 14 + nlen > dirSize) continue;
+
+        if (left != 0 && left != 0xFFFF) stack.push_back((uint32_t)left * 4);
+        if (right != 0 && right != 0xFFFF) stack.push_back((uint32_t)right * 4);
+
+        if (nlen > 0) {
+            XisoDirEntry ent = { std::string((const char *)&table[off + 14], nlen), sec, sz, (attr & 0x10) != 0 };
+            outEntries.push_back(ent);
+        }
+    }
+    return true;
+}
+
+struct PendingXisoDir {
+    uint64_t startByte;
+    uint64_t endByte;
+    std::string destDir;
+    std::vector<uint8_t> buf;
+    uint64_t received;
+};
+
+struct PendingXisoFile {
+    uint64_t startByte;
+    uint64_t endByte;
+    std::string destPath;
+    HANDLE hFile;
+    uint64_t written;
+};
+
+struct ZipToFolderStreamState {
+    std::string outRoot;
+    std::string dispName;
+    GodLogCallback logFn;
+
+    uint64_t isoTotalSize;
+    bool partitionFound;
+    uint64_t partitionOffset;
+    uint64_t partCursor;
+    bool outOfOrder;
+    bool ioError;
+
+    uint64_t candOffsets[4];
+    bool candChecked[4];
+    uint8_t candSec32[4][32]; // magic(20) + rootSector(4) + rootSize(4)
+
+    std::vector<PendingXisoDir> pendingDirs;
+    std::vector<PendingXisoFile> pendingFiles;
+    uint32_t filesCompleted;
+    uint64_t bytesExtracted;
+    DWORD lastTick;
+
+    ZipToFolderStreamState()
+        : logFn(NULL), isoTotalSize(0), partitionFound(false), partitionOffset(0), partCursor(0),
+          outOfOrder(false), ioError(false), filesCompleted(0), bytesExtracted(0), lastTick(0) {
+        candOffsets[0] = 0ULL;
+        candOffsets[1] = 0x02080000ULL;
+        candOffsets[2] = 0x0FD90000ULL;
+        candOffsets[3] = 0x18300000ULL;
+        memset(candChecked, 0, sizeof(candChecked));
+        memset(candSec32, 0, sizeof(candSec32));
+        lastTick = GetTickCount();
+    }
+
+    void CloseAllHandles() {
+        for (size_t i = 0; i < pendingFiles.size(); ++i) {
+            if (pendingFiles[i].hFile != INVALID_HANDLE_VALUE) {
+                CloseHandle(pendingFiles[i].hFile);
+                pendingFiles[i].hFile = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    void QueueDirectory(uint32_t sector, uint32_t size, const std::string &destDir) {
+        ForceCreateDirectoryTree(destDir.c_str());
+        if (size == 0) return;
+        if (size > 16 * 1024 * 1024) { outOfOrder = true; return; }
+        uint64_t sByte = (uint64_t)sector * SECTOR_SIZE;
+        if (sByte < partCursor) { outOfOrder = true; return; }
+        PendingXisoDir d;
+        d.startByte = sByte;
+        d.endByte = sByte + (uint64_t)size;
+        d.destDir = destDir;
+        d.buf.resize(size, 0);
+        d.received = 0;
+        pendingDirs.push_back(d);
+    }
+
+    void QueueFile(uint32_t sector, uint32_t size, const std::string &destPath) {
+        if (size == 0) {
+            HANDLE hEmpty = CreateFileA(destPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hEmpty == INVALID_HANDLE_VALUE) { ioError = true; return; }
+            CloseHandle(hEmpty);
+            filesCompleted++;
+            return;
+        }
+        uint64_t sByte = (uint64_t)sector * SECTOR_SIZE;
+        if (sByte < partCursor) { outOfOrder = true; return; }
+        PendingXisoFile f;
+        f.startByte = sByte;
+        f.endByte = sByte + (uint64_t)size;
+        f.destPath = destPath;
+        f.hFile = INVALID_HANDLE_VALUE;
+        f.written = 0;
+        pendingFiles.push_back(f);
+    }
+
+    bool FeedPartitionSlice(uint64_t sliceStart, const uint8_t *data, size_t len) {
+        if (len == 0) return true;
+        uint64_t sliceEnd = sliceStart + (uint64_t)len;
+        partCursor = sliceStart;
+
+        // 1. Feed any pending directories overlapping [sliceStart, sliceEnd)
+        for (size_t i = 0; i < pendingDirs.size(); ) {
+            PendingXisoDir &d = pendingDirs[i];
+            if (sliceStart < d.endByte && sliceEnd > d.startByte) {
+                uint64_t ovStart = (sliceStart > d.startByte) ? sliceStart : d.startByte;
+                uint64_t ovEnd = (sliceEnd < d.endByte) ? sliceEnd : d.endByte;
+                size_t copyLen = (size_t)(ovEnd - ovStart);
+                memcpy(&d.buf[(size_t)(ovStart - d.startByte)], data + (size_t)(ovStart - sliceStart), copyLen);
+                d.received += copyLen;
+            }
+            if (sliceEnd >= d.endByte) {
+                std::vector<XisoDirEntry> entries;
+                std::string curDir = d.destDir;
+                uint64_t dirEndPos = d.endByte;
+                bool parsed = ParseXisoDirectoryBuffer(&d.buf[0], (uint32_t)d.buf.size(), entries);
+                pendingDirs.erase(pendingDirs.begin() + i);
+                if (!parsed) { outOfOrder = true; return false; }
+
+                // Advance partCursor to dirEndPos while queueing children, then check if any child starts inside this same slice!
+                partCursor = dirEndPos;
+                for (size_t e = 0; e < entries.size(); ++e) {
+                    if (_stricmp(entries[e].name.c_str(), "$SystemUpdate") == 0 ||
+                        _stricmp(entries[e].name.c_str(), "$$ystemUpdate") == 0) continue;
+                    std::string childPath = curDir + "\\" + entries[e].name;
+                    if (entries[e].isDir) {
+                        QueueDirectory(entries[e].sector, entries[e].size, childPath);
+                    } else {
+                        QueueFile(entries[e].sector, entries[e].size, childPath);
+                    }
+                    if (outOfOrder || ioError) return false;
+                }
+                continue;
+            }
+            ++i;
+        }
+
+        // 2. Feed any pending files overlapping [sliceStart, sliceEnd)
+        for (size_t i = 0; i < pendingFiles.size(); ) {
+            PendingXisoFile &f = pendingFiles[i];
+            if (sliceStart < f.endByte && sliceEnd > f.startByte) {
+                if (f.hFile == INVALID_HANDLE_VALUE) {
+                    f.hFile = CreateFileA(f.destPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (f.hFile == INVALID_HANDLE_VALUE) { ioError = true; return false; }
+                }
+                uint64_t ovStart = (sliceStart > f.startByte) ? sliceStart : f.startByte;
+                uint64_t ovEnd = (sliceEnd < f.endByte) ? sliceEnd : f.endByte;
+                size_t copyLen = (size_t)(ovEnd - ovStart);
+                DWORD wb = 0;
+                if (!WriteFile(f.hFile, data + (size_t)(ovStart - sliceStart), (DWORD)copyLen, &wb, NULL) || wb != (DWORD)copyLen) {
+                    ioError = true;
+                    return false;
+                }
+                f.written += wb;
+                bytesExtracted += wb;
+            }
+            if (sliceEnd >= f.endByte) {
+                if (f.hFile != INVALID_HANDLE_VALUE) {
+                    CloseHandle(f.hFile);
+                    f.hFile = INVALID_HANDLE_VALUE;
+                }
+                filesCompleted++;
+                pendingFiles.erase(pendingFiles.begin() + i);
+                continue;
+            }
+            ++i;
+        }
+
+        partCursor = sliceEnd;
+        DWORD now = GetTickCount();
+        if (logFn && (now - lastTick >= 750)) {
+            lastTick = now;
+            uint64_t expectedPart = (isoTotalSize > partitionOffset) ? (isoTotalSize - partitionOffset) : partCursor;
+            unsigned int pct = expectedPart > 0 ? (unsigned int)((partCursor * 100ULL) / expectedPart) : 100;
+            if (pct > 100) pct = 100;
+            logFn("ZIP->XEX [%s]: %u%% (%.1f / %.1f MB) [%u files]\n",
+                  dispName.c_str(), pct, partCursor / (1024.0 * 1024.0), expectedPart / (1024.0 * 1024.0), filesCompleted);
+        }
+        return true;
+    }
+};
+
+static size_t ZipToFolderWriteCallback(void *opaque, mz_uint64 fileOfs, const void *buf, size_t n) {
+    ZipToFolderStreamState *st = (ZipToFolderStreamState *)opaque;
+    if (!st || st->ioError || st->outOfOrder) return 0;
+    const uint8_t *src = (const uint8_t *)buf;
+    uint64_t chunkStart = (uint64_t)fileOfs;
+    uint64_t chunkEnd = chunkStart + (uint64_t)n;
+
+    if (!st->partitionFound) {
+        for (int i = 0; i < 4; ++i) {
+            if (st->candChecked[i]) continue;
+            uint64_t cOff = st->candOffsets[i];
+            uint64_t s32Start = cOff + 32ULL * SECTOR_SIZE;
+            uint64_t s32End = s32Start + 28ULL; // 20-byte magic + 4-byte rootSector + 4-byte rootSize
+
+            if (chunkStart < s32End && chunkEnd > s32Start) {
+                uint64_t ovStart = (chunkStart > s32Start) ? chunkStart : s32Start;
+                uint64_t ovEnd = (chunkEnd < s32End) ? chunkEnd : s32End;
+                memcpy(st->candSec32[i] + (size_t)(ovStart - s32Start), src + (size_t)(ovStart - chunkStart), (size_t)(ovEnd - ovStart));
+            }
+            if (chunkEnd >= s32End) {
+                st->candChecked[i] = true;
+                if (memcmp(st->candSec32[i], "MICROSOFT*XBOX*MEDIA", 20) == 0) {
+                    uint32_t rootSector = Swap32(*(uint32_t *)(st->candSec32[i] + 20));
+                    uint32_t rootSize = Swap32(*(uint32_t *)(st->candSec32[i] + 24));
+                    st->partitionFound = true;
+                    st->partitionOffset = cOff;
+                    st->partCursor = 32ULL * SECTOR_SIZE + 28ULL;
+                    if (st->logFn) st->logFn("  Direct ZIP->XEX: Detected XISO partition at 0x%I64X (skipping temp ISO!)\n", cOff);
+                    st->QueueDirectory(rootSector, rootSize, st->outRoot);
+                    if (st->outOfOrder || st->ioError) return 0;
+                    if (chunkEnd > s32End) {
+                        uint64_t remStart = (chunkStart > s32End) ? chunkStart : s32End;
+                        size_t sliceOff = (size_t)(remStart - chunkStart);
+                        if (!st->FeedPartitionSlice(remStart - cOff, src + sliceOff, n - sliceOff)) return 0;
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        if (chunkEnd > st->partitionOffset) {
+            uint64_t pStart = chunkStart - st->partitionOffset;
+            if (!st->FeedPartitionSlice(pStart, src, n)) return 0;
+        }
+    }
+    return n;
+}
+
+int convertZipToFolder(const char *zipFirstPartPath, const char *outputFolder, const char *fallbackTitleName) {
+    if (!zipFirstPartPath || !outputFolder) return 2;
+
+    SplitFile input;
+    if (!input.openRead(zipFirstPartPath)) return 2;
+
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    zip.m_pRead = ZipGodSplitRead;
+    zip.m_pIO_opaque = &input;
+    if (!mz_zip_reader_init(&zip, (mz_uint64)input.size(), 0)) {
+        input.close();
+        return 2;
+    }
+
+    mz_uint count = mz_zip_reader_get_num_files(&zip);
+    int isoEntryIdx = -1;
+    int isoCount = 0;
+    mz_zip_archive_file_stat isoStat;
+    memset(&isoStat, 0, sizeof(isoStat));
+
+    for (mz_uint i = 0; i < count; ++i) {
+        if (mz_zip_reader_is_file_a_directory(&zip, i)) continue;
+        mz_zip_archive_file_stat st;
+        if (!mz_zip_reader_file_stat(&zip, i, &st)) continue;
+        size_t nlen = strlen(st.m_filename);
+        if (nlen > 4 && _stricmp(st.m_filename + nlen - 4, ".iso") == 0) {
+            isoCount++;
+            isoEntryIdx = (int)i;
+            isoStat = st;
+        }
+    }
+
+    if (isoCount != 1 || isoEntryIdx < 0 || isoStat.m_uncomp_size < 64ULL * SECTOR_SIZE || isoStat.m_is_encrypted) {
+        mz_zip_reader_end(&zip);
+        input.close();
+        return 2;
+    }
+
+    std::string cleanOut = outputFolder;
+    while (!cleanOut.empty() && (cleanOut[cleanOut.size() - 1] == '\\' || cleanOut[cleanOut.size() - 1] == '/'))
+        cleanOut.resize(cleanOut.size() - 1);
+    DeleteDirTreeRecursive(cleanOut);
+    ForceCreateDirectoryTree(cleanOut.c_str());
+
+    ZipToFolderStreamState st;
+    st.outRoot = cleanOut;
+    st.dispName = (fallbackTitleName && *fallbackTitleName) ? fallbackTitleName : isoStat.m_filename;
+    st.logFn = dprintf;
+    st.isoTotalSize = (uint64_t)isoStat.m_uncomp_size;
+
+    dprintf("Direct ZIP->XEX streaming: %s (%.1f MB ISO)\n", isoStat.m_filename, (double)isoStat.m_uncomp_size / (1024.0 * 1024.0));
+    bool okExtract = mz_zip_reader_extract_to_callback(&zip, (mz_uint)isoEntryIdx, ZipToFolderWriteCallback, &st, 0) != 0;
+    st.CloseAllHandles();
+    mz_zip_reader_end(&zip);
+    input.close();
+
+    if (!st.partitionFound || st.outOfOrder) {
+        dprintf("  Direct ZIP->XEX: %s; falling back to standard extraction...\n",
+                st.outOfOrder ? "Out-of-order XISO layout detected" : "Standard XISO header not detected");
+        DeleteDirTreeRecursive(cleanOut);
+        return 2;
+    }
+    if (!okExtract || st.ioError || !st.pendingDirs.empty() || !st.pendingFiles.empty()) {
+        dprintf("  Direct ZIP->XEX: Stream extraction failed.\n");
+        DeleteDirTreeRecursive(cleanOut);
+        return 1;
+    }
+
+    dprintf("Direct ZIP->XEX Ready: %s (%u files, %.1f MB)\n",
+            cleanOut.c_str(), st.filesCompleted, (double)st.bytesExtracted / (1024.0 * 1024.0));
+    return 0;
+}
 
