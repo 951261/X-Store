@@ -120,7 +120,10 @@ enum DownloadType {
     XBLA, 
     AUTO_UPDATE,
     DOWNLOAD_QUEUE,
-    IA_LOGIN
+    IA_LOGIN,
+    LOCAL_TO_GOD,
+    SCREENSAVER_SETTINGS,
+    CUSTOM_SOURCE
 };
 
 struct GameData
@@ -131,6 +134,13 @@ struct GameData
 	char safeGameFolderName[MAX_TEXT_LENGTH];
 	char outputFolder[MAX_TEXT_LENGTH];
     char fileFormat[MAX_TEXT_LENGTH];
+    bool convertToGod;
+    bool deleteSourceAfterGod;
+    char queueItemId[16];
+    int retryStage;
+    char customConsoleType[64];
+    char customTargetExts[128];
+    bool customUseSubfolder;
 };
 
 DWORD OpenKeyboardToString(
@@ -148,6 +158,8 @@ bool loadCache(std::string path, char * buffer);
 bool writeCache(std::string path, const char * buffer);
 bool clearCache();
 
-std::vector<GameData> showUI();
+bool isGodFormatEnabled();
+void ShowXStoreScreensaverMenu();
+std::vector<GameData> showUI(const std::vector<GameData> *initialQueue = NULL, bool *outDownloadNowPriority = NULL, std::vector<GameData> *outQueuedNormal = NULL);
 
 #endif

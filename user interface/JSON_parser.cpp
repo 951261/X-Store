@@ -18,7 +18,28 @@ bool findStringIC(const std::string & strHaystack, const std::string & strNeedle
   return (it != strHaystack.end() );
 }
 
-std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, const std::string searchString, const std::string metadataPath)
+static bool EndsWithIC(const std::string &str, const std::string &suffix)
+{
+    if (suffix.empty() || str.size() < suffix.size()) return false;
+    size_t off = str.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::toupper((unsigned char)str[off + i]) != std::toupper((unsigned char)suffix[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool EqualsIC(const std::string &a, const std::string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::toupper((unsigned char)a[i]) != std::toupper((unsigned char)b[i]))
+            return false;
+    }
+    return true;
+}
+
+std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, const std::string searchString, const std::string metadataPath, const std::vector<std::string> *extraExtensions)
 {
     std::vector<GameEntry> gamesList;
     std::string gameDownloadURLBase;
@@ -27,6 +48,7 @@ std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, c
 
     if(json == NULL) {
         dprintf("JSON parsing failed with error : %s\n", cJSON_GetErrorPtr());
+        return gamesList;
     }
 
     cJSON *files = cJSON_GetObjectItemCaseSensitive(json, "files");
@@ -74,20 +96,47 @@ std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, c
     {
         cJSON *gameName = cJSON_GetObjectItemCaseSensitive(fileName, "name");
         cJSON *fileFormat = cJSON_GetObjectItemCaseSensitive(fileName, "format");
-        if (cJSON_IsString(gameName) && (gameName->valuestring != NULL)
-            && cJSON_IsString(fileFormat) && (fileFormat->valuestring != NULL))
+        if (cJSON_IsString(gameName) && (gameName->valuestring != NULL))
         {
-            GameEntry game;
-            game.name = gameName->valuestring;
-            game.downloadURL = gameDownloadURLBase + std::string("/") + UrlEncodeQuery(game.name); 
-            game.fileFormat.assign(fileFormat->valuestring);
-            game.metadataPath.assign(metadataPath); // where the game was found
-
-            if(findStringIC(game.name, searchString) != true || (game.fileFormat != "ZIP" && game.fileFormat != "7Z") ) {
-                // if the search text is not found in the game name, then continue to the next entry
-                // Also, if the search result is in an unsupported format, continue
+            std::string nameStr = gameName->valuestring;
+            if (!findStringIC(nameStr, searchString))
                 continue;
+
+            std::string rawFmt = (cJSON_IsString(fileFormat) && fileFormat->valuestring != NULL)
+                                     ? std::string(fileFormat->valuestring)
+                                     : std::string();
+
+            std::string normFmt;
+            if (EndsWithIC(nameStr, ".zip") || EqualsIC(rawFmt, "ZIP")) {
+                normFmt = "ZIP";
+            } else if (EndsWithIC(nameStr, ".7z") || EqualsIC(rawFmt, "7Z") || EqualsIC(rawFmt, "7-Zip")) {
+                normFmt = "7Z";
+            } else if (EndsWithIC(nameStr, ".rar") || EqualsIC(rawFmt, "RAR")) {
+                normFmt = "RAR";
+            } else if (EndsWithIC(nameStr, ".tar")) {
+                normFmt = "TAR_DIR";
+            } else if (extraExtensions && !extraExtensions->empty()) {
+                for (size_t ei = 0; ei < extraExtensions->size(); ++ei) {
+                    if (EndsWithIC(nameStr, (*extraExtensions)[ei])) {
+                        normFmt = "RAW";
+                        break;
+                    }
+                }
             }
+
+            if (normFmt.empty())
+                continue;
+
+            GameEntry game;
+            if (normFmt == "TAR_DIR") {
+                game.name = "[TAR] " + nameStr;
+                game.downloadURL = std::string("https://archive.org/download/") + std::string(metadataPath) + "/" + UrlEncodeQuery(nameStr) + "/";
+            } else {
+                game.name = nameStr;
+                game.downloadURL = gameDownloadURLBase + std::string("/") + UrlEncodeQuery(game.name);
+            }
+            game.fileFormat = normFmt;
+            game.metadataPath.assign(metadataPath); // where the game was found
 
             gamesList.push_back(game); // append the game data to the vector
         }

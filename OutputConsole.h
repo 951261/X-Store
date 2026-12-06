@@ -51,5 +51,6 @@ void MakeConsole(const char *font, unsigned long BackgroundColor, unsigned long 
 
 void ClearConsole();
 void ClearConsoleOnNextPrint();
+void FlashConsoleBackground(unsigned long flashColor, unsigned long durationMs);
 
 // #include "Language.h"

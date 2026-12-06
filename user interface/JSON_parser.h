@@ -20,6 +20,6 @@ typedef struct
 } MediaEntry;
 
 
-std::vector<GameEntry> parse_JSON_search_results(const char* JSON_text_buffer, const std::string searchString, const std::string metadataPath = std::string());
+std::vector<GameEntry> parse_JSON_search_results(const char* JSON_text_buffer, const std::string searchString, const std::string metadataPath = std::string(), const std::vector<std::string> *extraExtensions = NULL);
 
 #endif

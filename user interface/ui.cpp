@@ -26,6 +26,8 @@ MAIN FUNCTION : showUI
 #include "JSON_parser.h"
 #include "../xiso extract/file-stuff.h"
 #include "../ia.h"
+#include "../title_db.h"
+#include "../custom_sources.h"
 
 #define TEXTBUFFER_SIZE (1024 * 10)
 #define HTML_BUFFER_CAPACITY (1024 * 1024 * 10);
@@ -51,10 +53,19 @@ static const char *GetDownloadTypeName(enum DownloadType type)
         return "Update X-Store";
 
     case DOWNLOAD_QUEUE:
-        return "Download Queue";
+        return "Process Queue";
 
     case IA_LOGIN:
         return "Re-login to the Internet Archive";
+
+    case LOCAL_TO_GOD:
+        return "Convert Local Game to GOD";
+
+    case SCREENSAVER_SETTINGS:
+        return "Screensaver Settings";
+
+    case CUSTOM_SOURCE:
+        return "Custom Sources";
 
     default:
         return "Unknown";
@@ -75,13 +86,22 @@ static enum DownloadType GetDownloadTypeFromIndex(int index)
         return XBLA;
 
     case 3:
-        return AUTO_UPDATE;
+        return CUSTOM_SOURCE;
 
     case 4:
-        return DOWNLOAD_QUEUE;
+        return AUTO_UPDATE;
 
     case 5:
+        return DOWNLOAD_QUEUE;
+
+    case 6:
         return IA_LOGIN;
+
+    case 7:
+        return SCREENSAVER_SETTINGS;
+
+    case 8:
+        return LOCAL_TO_GOD;
 
     default:
         return XBLA;
@@ -112,7 +132,7 @@ std::string UrlEncodeQuery(const std::string &value)
     return encoded;
 }
 
-static void WaitForControllerButtonsRelease()
+void WaitForControllerButtonsRelease()
 {
     XINPUT_STATE state;
     while (true)
@@ -125,7 +145,7 @@ static void WaitForControllerButtonsRelease()
     }
 }
 
-static int GetVerticalNavigationDirection(const XINPUT_STATE &state)
+int GetVerticalNavigationDirection(const XINPUT_STATE &state)
 {
     bool up = (state.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_UP) != 0 ||
               state.Gamepad.sThumbLY > NAVIGATION_STICK_THRESHOLD;
@@ -194,6 +214,8 @@ static void InitializeMenuInput(
     }
 }
 
+#include "god_ui.h"
+
 static void RenderDownloadTypeMenu(int selected, const std::vector<GameData> &gamesInfo)
 {
     char outputTextBuffer[TEXTBUFFER_SIZE] = " ";
@@ -201,20 +223,34 @@ static void RenderDownloadTypeMenu(int selected, const std::vector<GameData> &ga
     ClearConsoleOnNextPrint();
     _snprintf(outputTextBuffer, TEXTBUFFER_SIZE - strlen(outputTextBuffer), "Download Queue (%u items)\n\n", (unsigned int)gamesInfo.size());
 
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 8; ++i)
     {
         enum DownloadType type = GetDownloadTypeFromIndex(i);
         if (type == DOWNLOAD_QUEUE)
         {
-            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c Download all queued items%s\n",
-                      i == selected ? '>' : ' ',
-                      gamesInfo.empty() ? " (queue is empty)" : "");
+            if (i == selected)
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> Process all queued items%s\x9D\n",
+                          gamesInfo.empty() ? " (queue is empty)" : "");
+            }
+            else
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "  \x81" "Process all queued items\x9D" "%s\n",
+                          gamesInfo.empty() ? " (queue is empty)" : "");
+            }
         }
         else
         {
-            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c %s\n",
-                      i == selected ? '>' : ' ',
-                      GetDownloadTypeName(type));
+            if (i == selected)
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> %s\x9D\n",
+                          GetDownloadTypeName(type));
+            }
+            else
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "  %s\n",
+                          GetDownloadTypeName(type));
+            }
         }
     }
 
@@ -239,7 +275,7 @@ static void RenderDownloadTypeMenu(int selected, const std::vector<GameData> &ga
         }
     }
 
-    _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\nA: Select   B: Cancel   D-Pad/Left Stick: Move\n");
+    _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\nOutput Format: [%s] \x90" "(Press Y to toggle)\x9D" "\n\x81" "A: Select\x9D" "   \x90" "Y: Toggle GOD/XEX\x9D" "   \x8D" "B: Cancel\x9D" "\n", isGodFormatEnabled() ? "GOD (Games on Demand)" : "XEX (Extracted Files)");
 
     dprintf("%s", outputTextBuffer);
 }
@@ -277,6 +313,8 @@ static enum DownloadType ShowDownloadTypeMenu(const std::vector<GameData> &games
                 return selectedType;
         }
 
+        if (pressed & XINPUT_GAMEPAD_Y) { setGodFormatEnabled(!isGodFormatEnabled()); RenderDownloadTypeMenu(selected, gamesInfo); }
+
         if (pressed & XINPUT_GAMEPAD_B)
             return (enum DownloadType)0;
 
@@ -287,11 +325,115 @@ static enum DownloadType ShowDownloadTypeMenu(const std::vector<GameData> &games
         if (selected < 0)
             selected = 0;
 
-        if (selected >= 6)
-            selected = 5;
+        if (selected >= 8)
+            selected = 7;
 
         if (moved)
             RenderDownloadTypeMenu(selected, gamesInfo);
+
+        previousButtons = buttons;
+        Sleep(50);
+    }
+}
+
+static void RenderCustomSourcesMenu(const std::vector<CustomSourceEntry> &sources, int selected)
+{
+    char outputTextBuffer[TEXTBUFFER_SIZE] = " ";
+    ClearConsoleOnNextPrint();
+    _snprintf(outputTextBuffer, TEXTBUFFER_SIZE, "Custom Sources (game:\\CustomSources.txt)\n\n");
+
+    if (sources.empty())
+    {
+        _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer),
+                  "  No active sources found in game:\\CustomSources.txt\n"
+                  "  Add an @ ... @@ block with MenuItemName and WebAddress entries.\n\n"
+                  "\x8D" "B: Back\x9D\n");
+    }
+    else
+    {
+        for (size_t i = 0; i < sources.size(); ++i)
+        {
+            const CustomSourceEntry &s = sources[i];
+            if ((int)i == selected)
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer),
+                          "\x8F> %s [%s] (%u repo%s)\x9D\n",
+                          s.menuItemName.c_str(),
+                          s.targetConsoleType.empty() ? "Custom" : s.targetConsoleType.c_str(),
+                          (unsigned int)s.archiveOrgIds.size(),
+                          s.archiveOrgIds.size() == 1 ? "" : "s");
+            }
+            else
+            {
+                _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer),
+                          "  %s [%s] (%u repo%s)\n",
+                          s.menuItemName.c_str(),
+                          s.targetConsoleType.empty() ? "Custom" : s.targetConsoleType.c_str(),
+                          (unsigned int)s.archiveOrgIds.size(),
+                          s.archiveOrgIds.size() == 1 ? "" : "s");
+            }
+        }
+        if (selected >= 0 && selected < (int)sources.size())
+        {
+            const CustomSourceEntry &cur = sources[selected];
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer),
+                      "\nDest: %s\n",
+                      cur.targetExtractionPath.empty() ? "Hdd:\\ROMS" : cur.targetExtractionPath.c_str());
+        }
+        _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer),
+                  "\n\x81" "A: Search Source\x9D" "   \x8D" "B: Back\x9D\n");
+    }
+
+    dprintf("%s", outputTextBuffer);
+}
+
+static int ShowCustomSourcesMenu(const std::vector<CustomSourceEntry> &sources)
+{
+    int selected = 0;
+    WORD previousButtons = 0;
+    int previousDirection = 0;
+    DWORD nextRepeatTick = 0;
+
+    RenderCustomSourcesMenu(sources, selected);
+    InitializeMenuInput(&previousButtons, &previousDirection, &nextRepeatTick);
+
+    XINPUT_STATE state;
+    while (true)
+    {
+        ZeroMemory(&state, sizeof(state));
+        if (XInputGetState(0, &state) != ERROR_SUCCESS)
+        {
+            Sleep(50);
+            continue;
+        }
+
+        WORD buttons = state.Gamepad.wButtons;
+        WORD pressed = buttons & ~previousButtons;
+        int direction = GetVerticalNavigationDirection(state);
+
+        if (pressed & XINPUT_GAMEPAD_B)
+        {
+            WaitForControllerButtonsRelease();
+            return -1;
+        }
+
+        if ((pressed & XINPUT_GAMEPAD_A) && !sources.empty())
+        {
+            WaitForControllerButtonsRelease();
+            return selected;
+        }
+
+        if (!sources.empty())
+        {
+            bool moved = ShouldMoveSelection(direction, &previousDirection, &nextRepeatTick);
+            if (moved)
+            {
+                selected += direction;
+                if (selected < 0) selected = 0;
+                if (selected >= (int)sources.size()) selected = (int)sources.size() - 1;
+                RenderCustomSourcesMenu(sources, selected);
+            }
+        }
 
         previousButtons = buttons;
         Sleep(50);
@@ -382,16 +524,25 @@ static void RenderSearchResults(const std::vector<GameEntry> &list, int selected
 
         bool isMarked = (index >= 0 && index < (int)checked.size() && checked[index]);
         char marked = isMarked ? 'x' : ' ';
-        int lineColor = isMarked ? ATG::LINE_COLOR_YELLOW : ATG::LINE_COLOR_DEFAULT;
-        _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c%c%c %2d. [%c] %.200s\n",
-                  ATG::LINE_COLOR_TAG, lineColor,
-                  index == selected ? '>' : ' ',
-                  index + 1,
-                  marked,
-                  list[index].name.c_str());
+        if (index == selected)
+        {
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> %2d. [%c] %.200s\x9D\n",
+                      index + 1,
+                      marked,
+                      list[index].name.c_str());
+        }
+        else
+        {
+            int lineColor = isMarked ? ATG::LINE_COLOR_YELLOW : ATG::LINE_COLOR_DEFAULT;
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c%c  %2d. [%c] %.200s\n",
+                      ATG::LINE_COLOR_TAG, lineColor,
+                      index + 1,
+                      marked,
+                      list[index].name.c_str());
+        }
     }
 
-    _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\nX: Mark/Unmark   Y: Queue%s   A: Download Now   B: Back\nD-Pad/Left Stick: Move   LB/RB: Page\n",
+    _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\n\x8F" "X: Mark/Unmark\x9D" "   Y: Queue%s   A: Download Now   B: Back\nD-Pad/Left Stick: Move   LB/RB: Page\n",
               markedCount > 0 ? " Marked" : "");
 
     dprintf("%s", outputTextBuffer); // draw in one go to prevent flickering
@@ -533,12 +684,22 @@ static void RenderMediaResults(const std::vector<MediaEntry> list, const char *g
 
     for (int i = 0; i < (int)list.size(); ++i)
     {
-        _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "%c %2d. %s Disc %s version %s\n",
-                  i == selected ? '>' : ' ',
-                  i + 1,
-                  gameName ? gameName : "Selected game",
-                  list[i].disc.c_str(),
-                  list[i].version.c_str());
+        if (i == selected)
+        {
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\x8F> %2d. %s Disc %s version %s\x9D\n",
+                      i + 1,
+                      gameName ? gameName : "Selected game",
+                      list[i].disc.c_str(),
+                      list[i].version.c_str());
+        }
+        else
+        {
+            _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "  %2d. %s Disc %s version %s\n",
+                      i + 1,
+                      gameName ? gameName : "Selected game",
+                      list[i].disc.c_str(),
+                      list[i].version.c_str());
+        }
     }
 
     _snprintf(outputTextBuffer + strlen(outputTextBuffer), TEXTBUFFER_SIZE - strlen(outputTextBuffer), "\nA: Select   B: Back   D-Pad/Left Stick: Move\n");
@@ -798,8 +959,389 @@ std::string getURLbyIndex(const int downloadType, const int index) {
     }
 }
 
-std::vector<GameData> showUI()
+static std::string NormalizeInstallMatchKey(const std::string &raw)
 {
+    std::string s = raw;
+    size_t sl = s.find_last_of("\\/");
+    if (sl != std::string::npos) s = s.substr(sl + 1);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        size_t dot = s.find_last_of('.');
+        if (dot == std::string::npos) break;
+        std::string ext = s.substr(dot);
+        if (_stricmp(ext.c_str(), ".zip") == 0 || _stricmp(ext.c_str(), ".iso") == 0 ||
+            _stricmp(ext.c_str(), ".7z") == 0  || _stricmp(ext.c_str(), ".rar") == 0)
+            s = s.substr(0, dot);
+        else
+            break;
+    }
+    size_t cut = s.find_first_of("([");
+    if (cut != std::string::npos) s = s.substr(0, cut);
+    while (!s.empty() && (s[s.size() - 1] == ' ' || s[s.size() - 1] == ',' || s[s.size() - 1] == '-' || s[s.size() - 1] == '_'))
+        s.resize(s.size() - 1);
+    if (s.size() > 5 && _stricmp(s.c_str() + s.size() - 5, ", The") == 0)
+        s = "The " + s.substr(0, s.size() - 5);
+    else if (s.size() > 4 && _stricmp(s.c_str() + s.size() - 4, " The") == 0)
+        s = "The " + s.substr(0, s.size() - 4);
+    std::string key;
+    key.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') key += (char)(c - 'A' + 'a');
+        else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) key += (char)c;
+    }
+    return key;
+}
+
+static bool DirHasAnyEntries(const std::string &dirPath)
+{
+    WIN32_FIND_DATAA fd;
+    HANDLE hf = FindFirstFileA((dirPath + "\\*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do
+    {
+        if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0)
+        {
+            found = true;
+            break;
+        }
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+    return found;
+}
+
+static void ReadConfiguredStorePaths(std::string &outOgPath, std::string &out360Path, std::string &outContentPath)
+{
+    outOgPath = "Hdd:\\XGames";
+    out360Path = "Hdd:\\Games";
+    outContentPath = "Hdd:\\Content\\0000000000000000";
+    FILE *f = fopen("game:\\settings.txt", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f))
+    {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == ' ' || line[len - 1] == '\t'))
+            line[--len] = '\0';
+        if (strncmp(line, "original-xbox-path: ", 20) == 0 && strlen(line + 20) >= 3)
+            outOgPath = line + 20;
+        else if (strncmp(line, "xbox-360-path: ", 15) == 0 && strlen(line + 15) >= 3)
+            out360Path = line + 15;
+        else if (strncmp(line, "xbla-path: ", 11) == 0 && strlen(line + 11) >= 3)
+            outContentPath = line + 11;
+    }
+    fclose(f);
+}
+
+static std::string UrlDecodeBasicUI(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        if (in[i] == '%' && i + 2 < in.size())
+        {
+            char hex[3] = { in[i + 1], in[i + 2], '\0' };
+            char *endp = NULL;
+            long val = strtol(hex, &endp, 16);
+            if (endp == hex + 2) { out += (char)val; i += 2; continue; }
+        }
+        out += in[i];
+    }
+    return out;
+}
+
+static bool EndsWithIC_UI(const std::string &str, const char *suffix)
+{
+    size_t sLen = strlen(suffix);
+    if (str.size() < sLen) return false;
+    size_t off = str.size() - sLen;
+    for (size_t i = 0; i < sLen; ++i)
+    {
+        char a = str[off + i], b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool ContainsIC_UI(const std::string &hay, const std::string &needle)
+{
+    if (needle.empty()) return true;
+    std::string h = hay, n = needle;
+    for (size_t i = 0; i < h.size(); ++i) if (h[i] >= 'A' && h[i] <= 'Z') h[i] = (char)(h[i] + ('a' - 'A'));
+    for (size_t i = 0; i < n.size(); ++i) if (n[i] >= 'A' && n[i] <= 'Z') n[i] = (char)(n[i] + ('a' - 'A'));
+    return h.find(n) != std::string::npos;
+}
+
+static std::vector<GameEntry> ParseArchiveTarListingHtml(const char *html, const std::string &tarBaseUrl, const std::string &filterQuery, const std::string &metaPath, const std::vector<std::string> *extraExts)
+{
+    std::vector<GameEntry> results;
+    if (!html || !html[0]) return results;
+
+    const char *p = html;
+    while ((p = strstr(p, "href=\"")) != NULL)
+    {
+        p += 6;
+        const char *q = strchr(p, '"');
+        if (!q) break;
+        std::string href(p, (size_t)(q - p));
+        p = q + 1;
+
+        if (href.empty() || href[0] == '/' || href[0] == '?' || href[0] == '#' ||
+            href.find("://") != std::string::npos || href == "../" || href[href.size() - 1] == '/')
+            continue;
+
+        std::string decoded = UrlDecodeBasicUI(href);
+        size_t slash = decoded.find_last_of('/');
+        std::string displayName = (slash != std::string::npos) ? decoded.substr(slash + 1) : decoded;
+        if (displayName.empty()) continue;
+        if (!ContainsIC_UI(displayName, filterQuery)) continue;
+
+        std::string fmt;
+        if (EndsWithIC_UI(displayName, ".zip")) fmt = "ZIP";
+        else if (EndsWithIC_UI(displayName, ".7z")) fmt = "7Z";
+        else if (EndsWithIC_UI(displayName, ".rar")) fmt = "RAR";
+        else if (extraExts && !extraExts->empty())
+        {
+            for (size_t ei = 0; ei < extraExts->size(); ++ei)
+            {
+                if (EndsWithIC_UI(displayName, (*extraExts)[ei].c_str())) { fmt = "RAW"; break; }
+            }
+        }
+        else
+        {
+            // Allow common ROM/image files directly inside .tar when no ext filter is set
+            fmt = "RAW";
+        }
+        if (fmt.empty()) continue;
+
+        GameEntry ge;
+        ge.name = displayName;
+        ge.downloadURL = tarBaseUrl + href;
+        ge.fileFormat = fmt;
+        ge.metadataPath = metaPath;
+        results.push_back(ge);
+    }
+    return results;
+}
+
+static bool CheckIfCustomSourceTitleInstalled(const std::string &gameName, const CustomSourceEntry &src, std::string &outWhere)
+{
+    if (src.targetExtractionPath.empty()) return false;
+    std::string targetKey = NormalizeInstallMatchKey(gameName);
+    if (targetKey.size() < 2) return false;
+
+    std::string baseDir = src.targetExtractionPath;
+    while (!baseDir.empty() && baseDir[baseDir.size() - 1] == '\\') baseDir.resize(baseDir.size() - 1);
+
+    WIN32_FIND_DATAA fd;
+    HANDLE hf = FindFirstFileA((baseDir + "\\*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+
+    bool found = false;
+    do
+    {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        std::string entryKey = NormalizeInstallMatchKey(fd.cFileName);
+        if (entryKey.size() < 2) continue;
+
+        bool matched = (entryKey == targetKey) ||
+                       (entryKey.size() >= 18 && targetKey.size() > entryKey.size() && targetKey.compare(0, entryKey.size(), entryKey) == 0);
+        if (!matched) continue;
+
+        std::string fullPath = baseDir + "\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (DirHasAnyEntries(fullPath))
+            {
+                outWhere = "Custom Folder: " + fullPath;
+                found = true;
+                break;
+            }
+        }
+        else
+        {
+            outWhere = "Custom File: " + fullPath;
+            found = true;
+            break;
+        }
+    } while (FindNextFileA(hf, &fd));
+
+    FindClose(hf);
+    return found;
+}
+
+static bool CheckIfTitleAlreadyInstalled(const std::string &gameName, int downloadType, std::string &outWhere)
+{
+    std::string targetKey = NormalizeInstallMatchKey(gameName);
+    if (targetKey.size() < 2) return false;
+
+    std::string ogPath, x360Path, contentPath;
+    ReadConfiguredStorePaths(ogPath, x360Path, contentPath);
+
+    // 1. Check extracted folder installation
+    std::string folderBase = (downloadType == ORIGINAL_XBOX) ? ogPath : ((downloadType == XBOX_360) ? x360Path : "");
+    if (!folderBase.empty())
+    {
+        while (!folderBase.empty() && folderBase[folderBase.size() - 1] == '\\') folderBase.resize(folderBase.size() - 1);
+        WIN32_FIND_DATAA fd;
+        HANDLE hf = FindFirstFileA((folderBase + "\\*").c_str(), &fd);
+        if (hf != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+                if (NormalizeInstallMatchKey(fd.cFileName) == targetKey)
+                {
+                    std::string fullDir = folderBase + "\\" + fd.cFileName;
+                    if (DirHasAnyEntries(fullDir))
+                    {
+                        FindClose(hf);
+                        outWhere = "Folder: " + fullDir;
+                        return true;
+                    }
+                }
+            } while (FindNextFileA(hf, &fd));
+            FindClose(hf);
+        }
+    }
+
+    // 2. Check GOD / XBLA installation via baked 4,244-title DB (Title ID match)
+    std::vector<std::string> contentRoots;
+    if (!contentPath.empty())
+    {
+        std::string cp = contentPath;
+        while (!cp.empty() && cp[cp.size() - 1] == '\\') cp.resize(cp.size() - 1);
+        contentRoots.push_back(cp);
+    }
+    if (contentRoots.empty() || _stricmp(contentRoots[0].c_str(), "Hdd:\\Content\\0000000000000000") != 0)
+        contentRoots.push_back("Hdd:\\Content\\0000000000000000");
+
+    const char *subTypes[3] = { "00007000", "00005000", "000D0000" };
+    for (unsigned int i = 0; i < kTitleDbCount; ++i)
+    {
+        if (NormalizeInstallMatchKey(kTitleDb[i].name) != targetKey) continue;
+        char tidHex[16];
+        _snprintf(tidHex, sizeof(tidHex), "%08X", kTitleDb[i].tid);
+        for (size_t r = 0; r < contentRoots.size(); ++r)
+        {
+            for (int st = 0; st < 3; ++st)
+            {
+                std::string checkDir = contentRoots[r] + "\\" + tidHex + "\\" + subTypes[st];
+                if (DirHasAnyEntries(checkDir))
+                {
+                    outWhere = std::string((st == 2) ? "XBLA [" : "GOD [") + tidHex + "] (" + checkDir + ")";
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: scan installed GOD 44KB headers' 0x411 DisplayName for titles not in DB
+    for (size_t r = 0; r < contentRoots.size(); ++r)
+    {
+        WIN32_FIND_DATAA tfd;
+        HANDLE th = FindFirstFileA((contentRoots[r] + "\\*").c_str(), &tfd);
+        if (th == INVALID_HANDLE_VALUE) continue;
+        do
+        {
+            if (!(tfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (strlen(tfd.cFileName) != 8) continue;
+            for (int st = 0; st < 2; ++st)
+            {
+                std::string subDir = contentRoots[r] + "\\" + tfd.cFileName + "\\" + subTypes[st];
+                WIN32_FIND_DATAA hfd;
+                HANDLE hh = FindFirstFileA((subDir + "\\*").c_str(), &hfd);
+                if (hh == INVALID_HANDLE_VALUE) continue;
+                do
+                {
+                    if (hfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    if (hfd.nFileSizeHigh != 0 || (hfd.nFileSizeLow != 0xB000 && hfd.nFileSizeLow != 0xA000)) continue;
+                    std::string hdrFile = subDir + "\\" + hfd.cFileName;
+                    FILE *hf = fopen(hdrFile.c_str(), "rb");
+                    if (hf)
+                    {
+                        unsigned char buf[0x500];
+                        size_t rd = fread(buf, 1, sizeof(buf), hf);
+                        fclose(hf);
+                        if (rd >= 0x491 && (memcmp(buf, "LIVE", 4) == 0 || memcmp(buf, "CON ", 4) == 0 || memcmp(buf, "PIRS", 4) == 0))
+                        {
+                            std::string disp;
+                            for (int k = 0; k < 63; ++k)
+                            {
+                                unsigned short ch = ((unsigned short)buf[0x411 + k * 2] << 8) | (unsigned short)buf[0x411 + k * 2 + 1];
+                                if (ch == 0) break;
+                                if (ch >= 32 && ch < 127) disp += (char)ch;
+                            }
+                            if (NormalizeInstallMatchKey(disp) == targetKey)
+                            {
+                                FindClose(hh);
+                                FindClose(th);
+                                outWhere = std::string("GOD [") + tfd.cFileName + "] (" + disp + ")";
+                                return true;
+                            }
+                        }
+                    }
+                } while (FindNextFileA(hh, &hfd));
+                FindClose(hh);
+            }
+        } while (FindNextFileA(th, &tfd));
+        FindClose(th);
+    }
+
+    return false;
+}
+
+static bool PromptAlreadyInstalledConfirm(const char *gameName, const char *whereInstalled)
+{
+    XINPUT_STATE st;
+    for (;;)
+    {
+        ZeroMemory(&st, sizeof(st));
+        if (XInputGetState(0, &st) != ERROR_SUCCESS || st.Gamepad.wButtons == 0) break;
+        Sleep(25);
+    }
+
+    ClearConsole();
+    dprintf("\x82======================================================\x9D\n");
+    dprintf("\x82  TITLE ALREADY INSTALLED\x9D\n");
+    dprintf("\x82======================================================\x9D\n\n");
+    dprintf("  Title : \x83%s\x9D\n", gameName ? gameName : "Unknown");
+    dprintf("  Found : \x90%s\x9D\n\n", whereInstalled ? whereInstalled : "Installed");
+    dprintf("  This title appears to already be installed on your console.\n\n");
+    dprintf("  \x81[A]\x9D Queue Anyway (Overwrite / Reinstall)\n");
+    dprintf("  \x8D[B]\x9D Skip (Keep Existing Installation)\n");
+
+    WORD prev = 0;
+    for (;;)
+    {
+        ZeroMemory(&st, sizeof(st));
+        WORD btn = (XInputGetState(0, &st) == ERROR_SUCCESS) ? st.Gamepad.wButtons : 0;
+        WORD prs = btn & ~prev;
+        prev = btn;
+        if (prs & XINPUT_GAMEPAD_A)
+        {
+            while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(25);
+            return true;
+        }
+        if (prs & XINPUT_GAMEPAD_B)
+        {
+            while (XInputGetState(0, &st) == ERROR_SUCCESS && st.Gamepad.wButtons != 0) Sleep(25);
+            return false;
+        }
+        Sleep(30);
+    }
+}
+
+std::vector<GameData> showUI(const std::vector<GameData> *initialQueue, bool *outDownloadNowPriority, std::vector<GameData> *outQueuedNormal)
+{
+    if (outDownloadNowPriority) *outDownloadNowPriority = false;
+    if (outQueuedNormal) outQueuedNormal->clear();
     Sleep(1000);
 
     // IA_login();
@@ -807,6 +1349,8 @@ std::vector<GameData> showUI()
     // return std::vector<GameData>(); // REMOVE ME, this is for testing
 
     std::vector<GameData> gamesInfo;
+    if (initialQueue && !initialQueue->empty())
+        gamesInfo = *initialQueue;
 
 main_UI_loop_start:
     Sleep(250);
@@ -855,6 +1399,26 @@ main_UI_loop_start:
         if (downloadType == DOWNLOAD_QUEUE)
             return gamesInfo;
 
+        if (downloadType == SCREENSAVER_SETTINGS)
+        {
+            ShowXStoreScreensaverMenu();
+            continue;
+        }
+
+        if (downloadType == LOCAL_TO_GOD)
+        {
+            GameData localGame;
+            ZeroMemory(&localGame, sizeof(localGame));
+            if (ShowLocalGodBrowser(localGame))
+            {
+                gamesInfo.push_back(localGame);
+                ClearConsole();
+                dprintf("Queued local GOD conversion: %s\n", localGame.selectedGameName);
+                Sleep(700);
+            }
+            continue;
+        }
+
         if (downloadType == AUTO_UPDATE)
         {
             clearCache();
@@ -873,6 +1437,19 @@ main_UI_loop_start:
 
             Sleep(1800);
             continue;
+        }
+
+        CustomSourceEntry activeCustomSource;
+        bool hasCustomSource = false;
+        if (downloadType == CUSTOM_SOURCE)
+        {
+            std::vector<CustomSourceEntry> customSources = LoadCustomSourcesFromFile();
+            WaitForControllerButtonsRelease();
+            int csIdx = ShowCustomSourcesMenu(customSources);
+            if (csIdx < 0 || csIdx >= (int)customSources.size())
+                continue;
+            activeCustomSource = customSources[csIdx];
+            hasCustomSource = true;
         }
 
         unsigned long long outputBufferSize = HTML_BUFFER_CAPACITY;
@@ -898,23 +1475,57 @@ main_UI_loop_start:
 
         const std::string searchURL = XBLA_DOWNLOAD_BASE_URL "/metadata";
 
-        if (downloadType != ORIGINAL_XBOX && downloadType != XBOX_360 && downloadType != XBLA) {
+        if (downloadType != ORIGINAL_XBOX && downloadType != XBOX_360 && downloadType != XBLA && downloadType != CUSTOM_SOURCE) {
             dprintf("ERROR: Unrecognised download type\n");
             free(buffer);
             continue;
         }
 
         std::vector<GameEntry> list;
+        int totalRepos = hasCustomSource ? (int)activeCustomSource.archiveOrgIds.size() : getNumURLs(downloadType);
 
-		for (int i = 0; i < getNumURLs(downloadType); i++) {
-			std::string path = getURLbyIndex(downloadType, i);
+        for (int i = 0; i < totalRepos; i++) {
+            std::string path = hasCustomSource ? activeCustomSource.archiveOrgIds[i] : getURLbyIndex(downloadType, i);
+
+            // Direct bundle (.zip/, .tar/) or open web directory URL ending with '/'
+            bool isDirectDirUrl = (path.size() > 8 &&
+                                   (path.compare(0, 7, "http://") == 0 || path.compare(0, 8, "https://") == 0) &&
+                                   path[path.size() - 1] == '/');
+            if (isDirectDirUrl)
+            {
+                unsigned int h = 2166136261U;
+                for (size_t k = 0; k < path.size(); ++k) { h ^= (unsigned char)path[k]; h *= 16777619U; }
+                char cacheKey[32];
+                _snprintf(cacheKey, sizeof(cacheKey) - 1, "dir_%08X", h);
+                cacheKey[sizeof(cacheKey) - 1] = '\0';
+                std::string cacheName(cacheKey);
+
+                if (!(isCached(cacheName) && loadCache(cacheName, buffer)))
+                {
+                    outputBufferSize = HTML_BUFFER_CAPACITY;
+                    if (downloadFileHTTPS(path, "", buffer, &outputBufferSize, false, dprintf) != 200)
+                    {
+                        dprintf("Download bundle/directory listing failed (%s).\n", path.c_str());
+                        continue;
+                    }
+                    writeCache(cacheName, buffer);
+                }
+
+                std::vector<GameEntry> newList = ParseArchiveTarListingHtml(
+                    buffer, path, gameSearchString, path,
+                    hasCustomSource ? &activeCustomSource.targetExtensions : NULL);
+                list.insert(list.end(), newList.begin(), newList.end());
+                log_printf("Directory/bundle parsed succesfully, %d search results\n", list.size());
+                continue;
+            }
 
             if(!(isCached(path) && loadCache(path, buffer))) {
 
                 outputBufferSize = HTML_BUFFER_CAPACITY; // reset outputBufferSize
                 if (downloadFileHTTPS(searchURL + std::string("/") + path, "", buffer, &outputBufferSize, false, dprintf) != 200)
                 {
-                    dprintf("Download game list failed.\n");
+                    dprintf("Download game list failed (%s).\n", path.c_str());
+                    if (hasCustomSource) continue; // try remaining custom repos
                     free(buffer);
                     Sleep(500);
                     goto main_UI_loop_start;
@@ -932,7 +1543,11 @@ main_UI_loop_start:
 
             log_printf("Parsing JSON search results into a list\n");
 
-            std::vector<GameEntry> newList = parse_JSON_search_results(buffer, gameSearchString, path);
+            std::vector<GameEntry> newList = parse_JSON_search_results(
+                buffer,
+                gameSearchString,
+                path,
+                hasCustomSource ? &activeCustomSource.targetExtensions : NULL);
             list.insert(list.end(), newList.begin(), newList.end());
 
             log_printf("JSON parsed succesfully, %d search results\n", list.size());
@@ -946,51 +1561,148 @@ main_UI_loop_start:
             continue;
         }
 
+        // If user selected a [TAR] archive, browse its contents on Archive.org without downloading the whole tarball!
+        if (searchSelection.indices.size() == 1)
+        {
+            int firstIdx = searchSelection.indices[0];
+            if (firstIdx >= 0 && firstIdx < (int)list.size() && list[firstIdx].fileFormat == "TAR_DIR")
+            {
+                std::string tarUrl = list[firstIdx].downloadURL;
+                std::string tarMeta = list[firstIdx].metadataPath;
+                ClearConsole();
+                dprintf("Fetching .tar directory listing from Archive.org...\n%s\n", tarUrl.c_str());
+                outputBufferSize = HTML_BUFFER_CAPACITY;
+                int httpCode = downloadFileHTTPS(tarUrl, "", buffer, &outputBufferSize, false, dprintf);
+                if (httpCode != 200)
+                {
+                    dprintf("Failed to fetch .tar listing (HTTP %d).\n", httpCode);
+                    Sleep(1200);
+                    free(buffer);
+                    continue;
+                }
+                std::string tarFilter;
+                OpenKeyboardToString(
+                    XUSER_INDEX_ANY,
+                    &tarFilter,
+                    L"Filter inside .tar (blank = all)",
+                    L"Type game name or leave blank",
+                    L"");
+                std::vector<GameEntry> tarList = ParseArchiveTarListingHtml(
+                    buffer, tarUrl, tarFilter, tarMeta,
+                    hasCustomSource ? &activeCustomSource.targetExtensions : NULL);
+                if (tarList.empty())
+                {
+                    ClearConsole();
+                    dprintf("No matching files found inside .tar archive.\n");
+                    Sleep(1200);
+                    free(buffer);
+                    continue;
+                }
+                list = tarList;
+                searchSelection = ShowSearchResultsUI(list);
+                if (searchSelection.action == SEARCH_RESULT_CANCEL || searchSelection.indices.empty())
+                {
+                    free(buffer);
+                    continue;
+                }
+            }
+        }
+
         bool downloadImmediately =
             searchSelection.action == SEARCH_RESULT_DOWNLOAD_NOW;
 
-        if (downloadImmediately)
-            gamesInfo.clear();
-
+        std::vector<GameData> nowItems;
+        size_t addedCount = 0;
         for (size_t s = 0; s < searchSelection.indices.size(); ++s)
         {
             int selected = searchSelection.indices[s];
             if (selected < 0 || selected >= (int)list.size())
                 continue;
 
+            std::string existingWhere;
+            bool alreadyInstalled = false;
+            if (!hasCustomSource || IsXboxConsoleTypeCS(activeCustomSource.targetConsoleType))
+                alreadyInstalled = CheckIfTitleAlreadyInstalled(list[selected].name, downloadType, existingWhere);
+            else
+                alreadyInstalled = CheckIfCustomSourceTitleInstalled(list[selected].name, activeCustomSource, existingWhere);
+
+            if (!alreadyInstalled)
+            {
+                extern bool IsInDownloadedHistory(const char *url, const char *gameName, std::string &outWhere);
+                alreadyInstalled = IsInDownloadedHistory(list[selected].downloadURL.c_str(), list[selected].name.c_str(), existingWhere);
+            }
+
+            if (alreadyInstalled)
+            {
+                if (!PromptAlreadyInstalledConfirm(list[selected].name.c_str(), existingWhere.c_str()))
+                    continue;
+            }
+
             std::string finalDownloadURL = list[selected].downloadURL.c_str();
 
             GameData gameData;
             ZeroMemory(&gameData, sizeof(gameData));
             gameData.downloadType = downloadType;
+            gameData.convertToGod = hasCustomSource
+                                        ? (IsXboxConsoleTypeCS(activeCustomSource.targetConsoleType) ? isGodFormatEnabled() : false)
+                                        : isGodFormatEnabled();
             strncpy(gameData.fileFormat, list[selected].fileFormat.c_str(), sizeof(gameData.fileFormat) - 1);
             strncpy(gameData.selectedGameName, list[selected].name.c_str(), sizeof(gameData.selectedGameName) - 1);
             strncpy(gameData.selectedGameURL, finalDownloadURL.c_str(), sizeof(gameData.selectedGameURL) - 1);
+            if (hasCustomSource)
+            {
+                strncpy(gameData.outputFolder, activeCustomSource.targetExtractionPath.c_str(), sizeof(gameData.outputFolder) - 1);
+                strncpy(gameData.customConsoleType, activeCustomSource.targetConsoleType.c_str(), sizeof(gameData.customConsoleType) - 1);
+                std::string joinedExts;
+                for (size_t ei = 0; ei < activeCustomSource.targetExtensions.size(); ++ei)
+                {
+                    if (ei > 0) joinedExts += ",";
+                    joinedExts += activeCustomSource.targetExtensions[ei];
+                }
+                strncpy(gameData.customTargetExts, joinedExts.c_str(), sizeof(gameData.customTargetExts) - 1);
+                gameData.customUseSubfolder = activeCustomSource.useSubfolder;
+            }
 
-            gamesInfo.push_back(gameData);
+            if (downloadImmediately)
+                nowItems.push_back(gameData);
+            else
+                gamesInfo.push_back(gameData);
+            addedCount++;
         }
 
         ClearConsole();
-        if (searchSelection.indices.size() == 1 && searchSelection.indices[0] >= 0 && searchSelection.indices[0] < (int)list.size())
+        if (addedCount == 0)
+        {
+            dprintf("Skipped already-installed title(s).\n");
+            free(buffer);
+            Sleep(600);
+            continue;
+        }
+        else if (addedCount == 1)
         {
             dprintf(downloadImmediately
-                        ? "Preparing to download %s\n"
+                        ? "Adding %s to Priority Queue...\n"
                         : "Queued %s\n",
-                    list[searchSelection.indices[0]].name.c_str());
+                    downloadImmediately ? nowItems.back().selectedGameName : gamesInfo.back().selectedGameName);
         }
         else
         {
             dprintf(downloadImmediately
-                        ? "Preparing to download %u games\n"
+                        ? "Adding %u games to Priority Queue...\n"
                         : "Queued %u games\n",
-                    (unsigned int)searchSelection.indices.size());
+                    (unsigned int)addedCount);
         }
 
         free(buffer);
 
         if (downloadImmediately)
-            return gamesInfo;
+        {
+            if (outDownloadNowPriority) *outDownloadNowPriority = true;
+            if (outQueuedNormal && !gamesInfo.empty()) *outQueuedNormal = gamesInfo;
+            return nowItems;
+        }
 
         Sleep(500);
     }
 }
+

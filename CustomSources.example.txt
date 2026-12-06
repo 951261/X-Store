@@ -1,0 +1,70 @@
+# =============================================================================
+# X-Store Custom Sources Example (rename to CustomSources.txt next to X-Store.xex)
+# =============================================================================
+#
+# Place CustomSources.txt in the same folder as X-Store.xex (game:\CustomSources.txt)
+# or at the root of your internal HDD (Hdd:\CustomSources.txt).
+#
+# Syntax:
+#   - Lines starting with # or ; are comments.
+#   - Each [Section Name] becomes a menu item under "Custom Sources".
+#
+# Keys per section:
+#   console   = Emulator / system tag (e.g. PS1, NES, SNES, N64, GENESIS, GBA,
+#               FBNEO, SCUMMVM, XBOX, XBOX360).
+#               * Use XBOX or XBOX360 for Xbox/360 repos (uses GOD/XEX toggle).
+#               * Any other tag extracts/saves ROMs directly to `path`.
+#   path      = Destination folder on your console (e.g. Hdd:\ROMS\PS1).
+#               (Both Hdd:\ and Hdd1:\ map to the internal hard drive.)
+#   subfolder = yes | no (default: yes)
+#               * yes: extracts each game into path\<CleanGameName>\
+#                      (multi-disc titles like Disc 1 & Disc 2 merge into one folder).
+#               * no : extracts/saves files directly into `path`.
+#   ext       = OPTIONAL comma-separated file extensions (e.g. .zip, .gba, .chd).
+#               * Omit ext (or leave blank) to extract ALL files & subfolders
+#                 from .zip / .7z / .rar archives (recommended for PS1 & ScummVM).
+#               * Listing .zip, .7z, or .rar in `ext` keeps that archive as-is
+#                 instead of extracting it (recommended for Arcade/FBNeo ROMs).
+#   url       = Repeat one `url =` line per source. Supports 3 URL types:
+#               1) Archive.org repo URL or ID (searches all files in the repo):
+#                    url = https://archive.org/download/example_repo_id
+#               2) Direct Archive.org .zip/ or .tar/ bundle URL (ends with '/'):
+#                    url = https://archive.org/download/example_repo/pack.zip/
+#                    url = https://archive.org/download/example_repo/pack.tar/
+#                  X-Store caches the bundle's directory listing and lets you
+#                  search & download individual ROMs without downloading the whole pack!
+#               3) Any HTTP/HTTPS open web directory index (ends with '/'):
+#                    url = http://192.168.1.50:8000/ROMS/PS1/
+# =============================================================================
+
+[Playstation Games]
+console   = PS1
+path      = Hdd:\ROMS\PS1
+subfolder = yes
+url       = https://archive.org/download/example_ps1_part1
+url       = https://archive.org/download/example_ps1_part2
+
+[SNES Games (Direct Bundle Search)]
+console   = SNES
+path      = Hdd:\ROMS\SNES
+subfolder = no
+url       = https://archive.org/download/example_snes_repo/SNES_Romset.zip/
+
+[Arcade / FinalBurn Neo (Keep Zipped)]
+console   = FBNEO
+ext       = .zip
+path      = Hdd:\ROMS\FBNEO
+subfolder = no
+url       = https://archive.org/download/example_fbneo_repo
+
+[ScummVM Games (Full Subfolders)]
+console   = SCUMMVM
+path      = Hdd:\ROMS\SCUMMVM
+subfolder = yes
+url       = https://archive.org/download/example_scummvm_repo/ScummVM_Pack.tar/
+
+# [Local PC / NAS Open Directory Example]
+# console   = GBA
+# path      = Hdd:\ROMS\GBA
+# subfolder = no
+# url       = http://192.168.1.100:8000/ROMS/GBA/

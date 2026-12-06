@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <string>
+#include <vector>
+#include <utility>
 
 namespace
 {
@@ -157,6 +160,128 @@ namespace
         return length;
     }
 
+    std::string MakeFatxSafeComponent(const char *component, size_t length, size_t limit)
+    {
+        std::string raw(component, length);
+        for (size_t i = 0; i < raw.size(); ++i)
+        {
+            unsigned char c = (unsigned char)raw[i];
+            if (c < 32 || c >= 127 || strchr("\"<>|*?,;=+[]", (char)c))
+                raw[i] = '_';
+        }
+        while (!raw.empty() && (raw[raw.size() - 1] == '.' || raw[raw.size() - 1] == ' '))
+            raw.resize(raw.size() - 1);
+        if (raw.size() <= limit)
+            return raw;
+
+        // Preserve file extension (e.g. ".bin", ".cue") and any trailing "(Track NN)" suffix
+        std::string ext;
+        size_t dot = raw.find_last_of('.');
+        if (dot != std::string::npos && dot > 0 && raw.size() - dot <= 8)
+        {
+            ext = raw.substr(dot);
+            raw = raw.substr(0, dot);
+        }
+
+        std::string trackTag;
+        size_t trkPos = raw.rfind("(Track ");
+        if (trkPos == std::string::npos) trkPos = raw.rfind("(track ");
+        if (trkPos != std::string::npos)
+        {
+            size_t trkEnd = raw.find(')', trkPos);
+            if (trkEnd != std::string::npos && trkEnd - trkPos <= 14)
+            {
+                // Compact "(Track 01)" -> "(T01)" to save FATX characters
+                std::string numStr = raw.substr(trkPos + 7, trkEnd - (trkPos + 7));
+                trackTag = " (T" + numStr + ")";
+                raw.erase(trkPos, trkEnd - trkPos + 1);
+            }
+        }
+
+        size_t suffixLen = trackTag.size() + ext.size();
+        if (suffixLen >= limit)
+            return raw.substr(0, limit);
+        size_t maxBase = limit - suffixLen;
+
+        // If base is still too long, strip redundant (...) region/language tags first
+        if (raw.size() > maxBase)
+        {
+            std::string stripped;
+            size_t i = 0;
+            while (i < raw.size())
+            {
+                if (raw[i] == '(')
+                {
+                    size_t close = raw.find(')', i + 1);
+                    if (close != std::string::npos)
+                    {
+                        std::string inner = raw.substr(i + 1, close - (i + 1));
+                        std::string low = inner;
+                        for (size_t k = 0; k < low.size(); ++k)
+                            if (low[k] >= 'A' && low[k] <= 'Z') low[k] = (char)(low[k] + ('a' - 'A'));
+                        if (low.find("disc") == 0 || low.find("disk") == 0 || low.find("cd") == 0)
+                            stripped += raw.substr(i, close - i + 1);
+                        i = close + 1;
+                        continue;
+                    }
+                    else break;
+                }
+                stripped += raw[i++];
+            }
+            if (!stripped.empty()) raw = stripped;
+        }
+
+        if (raw.size() > maxBase)
+            raw.resize(maxBase);
+        // Strip any dangling unclosed '(' caused by truncation
+        size_t lastOpen = raw.rfind('(');
+        size_t lastClose = raw.rfind(')');
+        if (lastOpen != std::string::npos && (lastClose == std::string::npos || lastOpen > lastClose))
+            raw.resize(lastOpen);
+        while (!raw.empty() && (raw[raw.size() - 1] == '.' || raw[raw.size() - 1] == ' ' || raw[raw.size() - 1] == '-'))
+            raw.resize(raw.size() - 1);
+        if (raw.empty()) raw = "file";
+        return raw + trackTag + ext;
+    }
+
+    void RewriteCueFileReferences(const std::string &cuePath, const std::vector<std::pair<std::string, std::string> > &renames)
+    {
+        if (renames.empty()) return;
+        FILE *f = fopen(cuePath.c_str(), "rb");
+        if (!f) return;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz <= 0 || sz > 262144) { fclose(f); return; }
+        std::string content((size_t)sz, '\0');
+        if (fread(&content[0], 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return; }
+        fclose(f);
+
+        bool changed = false;
+        for (size_t i = 0; i < renames.size(); ++i)
+        {
+            const std::string &origName = renames[i].first;
+            const std::string &newName = renames[i].second;
+            if (origName.empty() || origName == newName) continue;
+            size_t pos = 0;
+            while ((pos = content.find(origName, pos)) != std::string::npos)
+            {
+                content.replace(pos, origName.size(), newName);
+                pos += newName.size();
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            FILE *wf = fopen(cuePath.c_str(), "wb");
+            if (wf)
+            {
+                fwrite(content.data(), 1, content.size(), wf);
+                fclose(wf);
+            }
+        }
+    }
+
     // Validate the entire original component before optionally shortening it.
     // Normalize redundant separators and '.'; reject '..' and device paths.
     bool AppendRelativePath(char path[MAX_PATH], const char *name, bool isXBLA)
@@ -179,23 +304,30 @@ namespace
                 ++p;
             if (!length || (length == 1 && component[0] == '.'))
                 continue;
-            // Reject trailing dots/spaces too, since filesystem normalization
-            // can otherwise turn a seemingly harmless component into '..'.
-            if (component[length - 1] == '.' || component[length - 1] == ' ')
+            if (length == 2 && component[0] == '.' && component[1] == '.')
                 return false;
+            std::string safeComp;
+            const char *usePtr = component;
+            size_t useLen = length;
             if (isXBLA)
             {
-                length = LimitedNameLength(component, length, XBLA_MAX_NAME_LENGTH);
-                if (!length)
+                safeComp = MakeFatxSafeComponent(component, length, XBLA_MAX_NAME_LENGTH);
+                if (safeComp.empty())
                     return false;
+                usePtr = safeComp.c_str();
+                useLen = safeComp.size();
+            }
+            else if (component[length - 1] == '.' || component[length - 1] == ' ')
+            {
+                return false;
             }
             bool separator = used != 0 && path[used - 1] != '\\';
-            if (length >= MAX_PATH - used - (separator ? 1 : 0))
+            if (useLen >= MAX_PATH - used - (separator ? 1 : 0))
                 return false;
             if (separator)
                 path[used++] = '\\';
-            memcpy(path + used, component, length);
-            used += length;
+            memcpy(path + used, usePtr, useLen);
+            used += useLen;
             path[used] = '\0';
         }
         return true;
@@ -361,7 +493,9 @@ namespace
 
     bool ExtractEntry(mz_zip_archive *zip, mz_uint index,
                       const char *root, const char *firstPart, bool isXBLA,
-                      ZipProgress *progress)
+                      ZipProgress *progress,
+                      std::vector<std::pair<std::string, std::string> > *renames = NULL,
+                      std::vector<std::string> *cueFiles = NULL)
     {
         mz_zip_archive_file_stat stat;
         if (!mz_zip_reader_file_stat(zip, index, &stat))
@@ -385,13 +519,24 @@ namespace
         char shortName[32];
         const char *outputName = name;
 
-        if (isIso)
+        if (isIso && !isXBLA)
         {
             // Each ZIP entry index is unique within this archive.
             _snprintf(shortName, sizeof(shortName),
                     "tmp_%u.iso", (unsigned int)index);
             shortName[sizeof(shortName) - 1] = '\0';
             outputName = shortName;
+        }
+
+        std::string origBaseName;
+        if (!directory)
+        {
+            const char *sl1 = strrchr(outputName, '/');
+            const char *sl2 = strrchr(outputName, '\\');
+            const char *bn = outputName;
+            if (sl1 && sl1 + 1 > bn) bn = sl1 + 1;
+            if (sl2 && sl2 + 1 > bn) bn = sl2 + 1;
+            origBaseName = bn;
         }
 
         char path[MAX_PATH];
@@ -445,6 +590,15 @@ namespace
                                path);
         if (!sizeMatches)
             return ReportError("Extracted size does not match the ZIP entry", path);
+        if (!directory && !origBaseName.empty())
+        {
+            const char *newSl = strrchr(path, '\\');
+            std::string newBase = newSl ? std::string(newSl + 1) : std::string(path);
+            if (renames && origBaseName != newBase)
+                renames->push_back(std::make_pair(origBaseName, newBase));
+            if (cueFiles && newBase.size() >= 4 && _stricmp(newBase.c_str() + newBase.size() - 4, ".cue") == 0)
+                cueFiles->push_back(std::string(path));
+        }
         return true;
     }
 }
@@ -488,11 +642,18 @@ int decompressZipFile(const char *inputFile, const char *outputPath, bool isXBLA
     ZipProgress progress;
     InitializeZipProgress(&progress, totalBytes);
 
+    std::vector<std::pair<std::string, std::string> > renames;
+    std::vector<std::string> cueFiles;
     bool ok = EnsureDirectories(root, true);
     if (!ok)
         ReportError("Cannot create extraction directory", root);
     for (mz_uint i = 0; ok && i < count; ++i)
-        ok = ExtractEntry(&zip, i, root, firstPart, isXBLA, &progress);
+        ok = ExtractEntry(&zip, i, root, firstPart, isXBLA, &progress, &renames, &cueFiles);
+    if (ok && !renames.empty() && !cueFiles.empty())
+    {
+        for (size_t ci = 0; ci < cueFiles.size(); ++ci)
+            RewriteCueFileReferences(cueFiles[ci], renames);
+    }
 
     // End miniz before releasing the callback's input object.
     if (!mz_zip_reader_end(&zip))

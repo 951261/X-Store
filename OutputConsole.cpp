@@ -86,6 +86,11 @@ void ClearConsoleOnNextPrint()
 	shouldClearScreen = true;
 }
 
+void FlashConsoleBackground(unsigned long flashColor, unsigned long durationMs)
+{
+	g_console.FlashBackground(flashColor, durationMs);
+}
+
 void __cdecl log_printf(const char* strFormat, ...) {
 	va_list pArglist;
 	va_start(pArglist, strFormat);

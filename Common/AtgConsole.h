@@ -72,8 +72,35 @@ public:
         m_bOutputToDebugChannel = bOutputToDebugChannel;
     }
 
+    struct ScreenGlyph
+    {
+        FLOAT x;
+        FLOAT y;
+        FLOAT scale;
+        D3DCOLOR color;
+        CHAR ch;
+        BYTE isOverlay;
+    };
+
+    VOID            DisplayScreenGlyphs( const ScreenGlyph* glyphs, UINT count, INT renderMode = 0 );
+    VOID            GetBackBufferSize( UINT* outW, UINT* outH ) const;
+    VOID            GetLatestLine( CHAR* outBuf, UINT outCap ) const;
+    VOID            SetSuppressRender( BOOL bSuppress );
+    VOID            SetSharedD3DMode( BOOL bShared );
+
     // method for rendering the console
     VOID            Render();
+
+    // Temporarily flash the console background color (e.g. green on success, red on error)
+    VOID            FlashBackground( D3DCOLOR colFlash, DWORD dwDurationMs )
+    {
+        D3DCOLOR prev = m_colBackColor;
+        m_colBackColor = colFlash;
+        Render();
+        Sleep( dwDurationMs );
+        m_colBackColor = prev;
+        Render();
+    }
 
     // method for scrolling the text window up/down
     VOID            ScrollUp( INT nLines );

@@ -1,21 +1,21 @@
 {
     "configurations": [
         {
-            "name": "Win32",
+            "name": "Xbox360",
             "includePath": [
                 "${workspaceFolder}/**",
-                "C:/Program Files (x86)/Microsoft Xbox 360 SDK/include/**"
+                "${env:XEDK}/include/xbox",
+                "${workspaceFolder}/../sdk-xdk/XDK/include/xbox"
             ],
             "defines": [
-                "_DEBUG",
-                "UNICODE",
-                "_UNICODE"
+                "NDEBUG",
+                "_XBOX",
+                "XBOX"
             ],
-            "windowsSdkVersion": "10.0.26100.0",
-            "compilerPath": "cl.exe",
-            "cStandard": "c17",
-            "cppStandard": "c++17",
-            "intelliSenseMode": "windows-msvc-x64"
+            "compilerPath": "",
+            "cStandard": "c11",
+            "cppStandard": "c++03",
+            "intelliSenseMode": "windows-msvc-x86"
         }
     ],
     "version": 4

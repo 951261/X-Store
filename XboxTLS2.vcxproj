@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="CodeAnalysis|Xbox 360">
@@ -315,6 +315,7 @@
     <ClCompile Include="dns.cpp" />
     <ClCompile Include="downloadFile.cpp" />
     <ClCompile Include="ia.cpp" />
+    <ClCompile Include="iso2god.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="OutputConsole.cpp" />
     <ClCompile Include="parsing.cpp" />
@@ -639,6 +640,9 @@
     </ClCompile>
     <ClCompile Include="xblaParsing.cpp" />
     <ClCompile Include="XboxTLS.cpp" />
+    <ClCompile Include="custom_sources.cpp" />
+    <ClCompile Include="store_queue_persist.cpp" />
+    <ClCompile Include="saver_engine.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="7zip\7z decompress.vcxproj">
