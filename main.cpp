@@ -32,6 +32,8 @@ DESCRIPTION : READ THE FILE NAME (Haha). This is the main file that coordinates 
 #include <vector>
 #include <algorithm>
 #include <string>
+#include <sstream>
+#include <fstream>
 #include "decompressZip.h"
 #include "ia.h"
 
@@ -774,6 +776,12 @@ int parseGameData(
 	return EXIT_FAILURE;
 }
 
+static std::string str_lastN(const std::string& input, const size_t n)
+{
+	if(n <= input.size()) return input; 
+    return input.substr(input.size() - n);
+}
+
 int main()
 {
 	remove(LOG_FILE_PATH);
@@ -814,7 +822,7 @@ int main()
 			return EXIT_SUCCESS;
 
 	exitFailed:
-		dprintf("Something went wrong! Press Y to search again, or B to exit\n");
+		dprintf("Something went wrong! Press Y to search again, X to dump the log file, or B to exit\n");
 
 		XINPUT_STATE state;
 		ZeroMemory(&state, sizeof(state));
@@ -839,6 +847,22 @@ int main()
 				else if (state.Gamepad.wButtons & XINPUT_GAMEPAD_Y)
 				{
 					break;
+				}
+				else if (state.Gamepad.wButtons & XINPUT_GAMEPAD_X)
+				{
+					// dump debuginfo.txt
+					std::stringstream debugFileContents;
+
+					std::ifstream debugFile(LOG_FILE_PATH);
+
+					debugFileContents << debugFile.rdbuf();
+
+					debugFile.close();
+
+					ClearConsole();
+					dprintf("%s\n\n###END OF DEBUG FILE###\n", str_lastN(debugFileContents.str(), MAX_TEXT_LENGTH ).c_str());
+
+					goto exitFailed;
 				}
 			}
 

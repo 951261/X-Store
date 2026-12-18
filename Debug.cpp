@@ -8,7 +8,7 @@ void debug_tls(const char* str)
         dprintf("%s\n", str);
 
     FILE* fp = NULL;
-    errno_t err = fopen_s(&fp, "game:\\DebugInfo.txt", "a+");
+    errno_t err = fopen_s(&fp, LOG_FILE_PATH, "a+");
     if(fp) {
         fprintf(fp, "%s\n", str);
         fclose(fp);
