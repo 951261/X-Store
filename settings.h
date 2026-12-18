@@ -3,7 +3,7 @@
 #ifndef SETTINGS_H
 #define SETTINGS_H
 
-#define CURRENT_VERSION "0.2.14"
+#define CURRENT_VERSION "0.2.15"
 
 // Verbose debugging
 // #define VERBOSE_DEBUG

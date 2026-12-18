@@ -515,6 +515,23 @@ static int parseSettings(const char *setting, const char *settingsFileBuff, char
 	return EXIT_SUCCESS;
 }
 
+void replace_substring(char *str, const char *old_sub, const char *new_sub) {
+    char *pos = strstr(str, old_sub);
+    if (pos == NULL) {
+        return; // Substring not found
+    }
+
+    size_t old_len = strlen(old_sub);
+    size_t new_len = strlen(new_sub);
+
+    // 1. Copy the shorter replacement string into place (without its null terminator)
+    memcpy(pos, new_sub, new_len);
+
+    // 2. Shift the remaining part of the string left (including the '\0' terminator)
+    // memmove is required because the source and destination memory overlap
+    memmove(pos + new_len, pos + old_len, strlen(pos + old_len) + 1);
+}
+
 struct Settings getSettings()
 {
 	struct Settings settings;
@@ -605,6 +622,15 @@ struct Settings getSettings()
 	fclose(fd);
 
 	free(buff);
+
+	// ensure HDD1 gets replaced with HDD
+	const char hddStr[] = "hdd1:\\";
+	const char newHddStr[] = "hdd:\\";
+
+	replace_substring(settings.legacyPath, hddStr, newHddStr);
+	replace_substring(settings.originalXboxPath, hddStr, newHddStr);
+	replace_substring(settings.xbox360Path, hddStr, newHddStr);
+	replace_substring(settings.xblaPath, hddStr, newHddStr);
 
 	return settings;
 }
