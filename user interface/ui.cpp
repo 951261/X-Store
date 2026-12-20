@@ -800,7 +800,7 @@ std::string getURLbyIndex(const int downloadType, const int index) {
 
 std::vector<GameData> showUI()
 {
-    Sleep(1000);
+    Sleep(1250);
 
     // IA_login();
 
