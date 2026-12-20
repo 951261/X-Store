@@ -2,14 +2,20 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 #include <string>
 
 #include <OutputConsole.h>
 
+#include "xblaParsing.h"
+
 #ifndef INVALID_FILE_ATTRIBUTES
 #define INVALID_FILE_ATTRIBUTES ((DWORD) - 1)
 #endif
+
+#define TITLE_ID_OFFSET 0x360
+#define TITLE_ID_LENGTH 4 // bytes
 
 static bool isPathSep(char c)
 {
@@ -426,4 +432,97 @@ char *findXblaTitleIdDir(const char *extractedRoot)
     }
 
     return match;
+}
+
+// because win32 is a pain
+static long getFileSize(const char *filename) {
+    FILE *fp = fopen(filename, "rb"); // Always use "rb" for accurate byte count
+    if (fp == NULL) {
+        log_printf("Failed to open %s\n", filename);
+        return -1;
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+
+    long size = ftell(fp);
+    fclose(fp);
+    return size;
+}
+
+static char *scanForTitleUpdateContainingDir(const char *dir, char *titleID)
+{
+    std::string search = joinPath(dir, "*");
+    WIN32_FIND_DATAA data;
+    HANDLE handle = FindFirstFileA(search.c_str(), &data);
+
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        return NULL;
+    }
+
+    char *match = NULL;
+    do
+    {
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (!isDotDir(data.cFileName))
+            {
+                std::string childPath = joinPath(dir, data.cFileName);
+                match = scanForTitleUpdateContainingDir(childPath.c_str(), titleID);
+            }
+        }
+        else if (_strnicmp(data.cFileName, "tu", 2) == 0)
+        {
+            match = dup_string_c(dir);
+
+            // now find the title ID
+            *titleID = 0;
+            std::string tuFile = joinPath(dir, data.cFileName);
+
+            if(getFileSize(tuFile.c_str()) < TITLE_ID_OFFSET + TITLE_ID_LENGTH) {
+                dprintf("%s\n", "ERROR: Invalid tu* title update file");
+                break;
+            }
+
+            uint32_t titleID_hex = 0;
+            FILE *fp = fopen(tuFile.c_str(), "rb");
+
+            if (fp == NULL) {
+                log_printf("Failed to open %s\n", tuFile.c_str());
+                break;
+            }
+
+            if (fseek(fp, TITLE_ID_OFFSET, SEEK_SET) != 0) {
+                log_printf("Failed to seek\n");
+                fclose(fp);
+                break;
+            }
+
+            fread(&titleID_hex, sizeof(titleID_hex), 1, fp);
+
+            if(titleID_hex) {
+                sprintf(titleID, "%08X", titleID_hex);
+            }
+
+            fclose(fp);
+
+            break;
+        }
+    } while (!match && FindNextFileA(handle, &data));
+
+    FindClose(handle);
+    return match;
+}
+
+char *findTitleUpdateContainingDir(const char *extractedRoot, char* titleID)
+{
+    if (!extractedRoot || !*extractedRoot || !pathIsDirectory(extractedRoot))
+    {
+        return NULL;
+    }
+
+    return scanForTitleUpdateContainingDir(extractedRoot, titleID);
 }

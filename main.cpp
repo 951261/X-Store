@@ -274,7 +274,7 @@ static std::string getPathNameIndex(std::string str, const int index)
 	}
 }
 
-int getGame(std::string URL, const std::string compressedFile, const std::string isoFolder, const std::string outputFolder, const int downloadType, const std::string fileFormat)
+int getGame(const std::string URL, const std::string compressedFile, const std::string isoFolder, const std::string outputFolder, const int downloadType, const std::string fileFormat)
 {
 	// goto skipDownloadAndExtract;
 
@@ -290,7 +290,7 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 		return EXIT_FAILURE;
 	}
 
-	int httpStatus = downloadFileHTTPS(URL, compressedFile, NULL, NULL, true, dprintf, headers);
+	int httpStatus = downloadFileHTTPSWithRedirects(URL, compressedFile, dprintf, headers);
 	if (httpStatus == -67) // download canceled
 	{
 		return EXIT_FAILURE;
@@ -324,7 +324,7 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 			return EXIT_FAILURE;
 		}
 	} else {
-		dprintf("Unrecognised archive format: %s\n", fileFormat.c_str());
+		dprintf("Unsupported archive format: %s\n", fileFormat.c_str());
 		return EXIT_FAILURE;
 	}
 
@@ -337,22 +337,45 @@ int getGame(std::string URL, const std::string compressedFile, const std::string
 
 	if (downloadType == XBLA)
 	{
+		std::string path;
+		std::string gameID;
+		std::string copyDestinationPath;
+
 		// copy to final DIR
 		// When downloading XBLA, isoFolder is actually the output folder
 		char *xblaDir = findXblaTitleIdDir(isoFolder.c_str());
-		if (xblaDir == NULL)
+		if (xblaDir != NULL)
 		{
-			dprintf("Failed to find XBLA directory\n");
-			return EXIT_FAILURE;
+			path = removeTrailingSlash(xblaDir);
+			gameID = getPathNameIndex(path, -1); // get final folder in path which SHOULD be the gameID
+
+			free(xblaDir);
+
+			copyDestinationPath = removeTrailingSlash(outputFolder) + "\\" + gameID;
+		} else {
+			log_printf("NOTE: Failed to find XBLA directory, searching for title updates\n");
+
+			char titleID[12] = "";
+			char *tuDir = findTitleUpdateContainingDir(isoFolder.c_str(), titleID);
+
+			if(tuDir == NULL) {
+				dprintf("ERROR: Failed to find XBLA/TU directory");
+				return EXIT_FAILURE;
+			}
+
+			if(*titleID == 0) {
+				dprintf("ERROR: Failed to find titleID\n");
+				return EXIT_FAILURE;
+			}
+
+			path = removeTrailingSlash(tuDir);
+			gameID = titleID;
+			free(tuDir);
+
+			// destination is gameID\content_type (where 000B0000 means TU)
+			copyDestinationPath = removeTrailingSlash(outputFolder) + "\\" + gameID + "\\000B0000";
 		}
 
-		std::string path = removeTrailingSlash(xblaDir);
-		std::string gameID = getPathNameIndex(path, -1); // get final folder in path which SHOULD be the gameID
-
-		free(xblaDir);
-
-		std::string copyDestinationPath = outputFolder;
-		copyDestinationPath = removeTrailingSlash(outputFolder) + "\\" + gameID;
 
 		// if (deleteDirectory(copyDestinationPath.c_str(), copyDestinationPath.length() + 2) != EXIT_SUCCESS) { // attempt to delete any old files
 		// 	log_printf("Warning: Failed to delete %s \n", copyDestinationPath.c_str());
@@ -761,11 +784,11 @@ int parseGameData(
 
 	if (gamesData.downloadType == XBLA)
 	{
-		downloadStatus = getGame(std::string(gamesData.selectedGameURL), "game:\\tmp.7z.001", gamesData.outputFolder, settings.xblaPath, gamesData.downloadType, std::string(gamesData.fileFormat));
+		downloadStatus = getGame(gamesData.selectedGameURL, "game:\\tmp.7z.001", gamesData.outputFolder, settings.xblaPath, gamesData.downloadType, std::string(gamesData.fileFormat));
 	}
 	else
 	{
-		downloadStatus = getGame(std::string(gamesData.selectedGameURL), "game:\\tmp.7z.001", "game:\\tmp_output", gamesData.outputFolder, gamesData.downloadType, std::string(gamesData.fileFormat));
+		downloadStatus = getGame(gamesData.selectedGameURL, "game:\\tmp.7z.001", "game:\\tmp_output", gamesData.outputFolder, gamesData.downloadType, std::string(gamesData.fileFormat));
 	}
 
 	if (downloadStatus == EXIT_SUCCESS)
@@ -778,7 +801,7 @@ int parseGameData(
 
 static std::string str_lastN(const std::string& input, const size_t n)
 {
-	if(n <= input.size()) return input; 
+	if(n >= input.size()) return input; 
     return input.substr(input.size() - n);
 }
 

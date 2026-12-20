@@ -57,6 +57,7 @@
 #include <limits.h>
 #include "Debug.h"
 #include "XboxTLS.h"
+#include "OutputConsole.h"
 #define MAX_ANCHORS 255
 // #define XBOXTLS_RECV_BUFFER_SIZE (128 * 1024)
 #define XBOXTLS_RECV_BUFFER_SIZE (4 * 1024 * 1024)
@@ -188,12 +189,36 @@ static int tls_socket_write(void* ctx, const unsigned char* buf, size_t len) {
 }
 
 static void XboxTLS_SetSocketOptions(SOCKET sock) {
-    BOOL opt_true = TRUE;
-    int recvBufferSize = XBOXTLS_RECV_BUFFER_SIZE;
+    const struct {
+        int level;
+        int option;
+        int requestedValue;
+        const char* name;
+    } options[] = {
+        { SOL_SOCKET, XBOX_SO_BYPASS_SECURITY, TRUE, "XBOX_SO_BYPASS_SECURITY" },
+        { SOL_SOCKET, SO_RCVBUF, XBOXTLS_RECV_BUFFER_SIZE, "SO_RCVBUF (bytes)" },
+        { IPPROTO_TCP, TCP_NODELAY, TRUE, "TCP_NODELAY" }
+    };
 
-    setsockopt(sock, SOL_SOCKET, XBOX_SO_BYPASS_SECURITY, (PCSTR)&opt_true, sizeof(opt_true));
-    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (PCSTR)&recvBufferSize, sizeof(recvBufferSize));
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (PCSTR)&opt_true, sizeof(opt_true));
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); ++i) {
+        const int setResult = setsockopt(sock, options[i].level, options[i].option,
+            (PCSTR)&options[i].requestedValue, sizeof(options[i].requestedValue));
+        const int setError = setResult == SOCKET_ERROR ? WSAGetLastError() : 0;
+
+        int actualValue = 0;
+        int actualSize = sizeof(actualValue);
+        char message[160];
+        if (getsockopt(sock, options[i].level, options[i].option,
+                (char*)&actualValue, &actualSize) == SOCKET_ERROR) {
+            const int getError = WSAGetLastError();
+            sprintf(message, "XboxTLS socket %s: requested=%d, setsockopt error=%d, getsockopt error=%d",
+                options[i].name, options[i].requestedValue, setError, getError);
+        } else {
+            sprintf(message, "XboxTLS socket %s: requested=%d, actual=%d, setsockopt error=%d",
+                options[i].name, options[i].requestedValue, actualValue, setError);
+        }
+        log_printf("%s", message);
+    }
 }
 
 static void XboxTLS_UseFastDownloadSuites(br_ssl_client_context* sc) {

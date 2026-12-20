@@ -33,6 +33,8 @@ std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, c
     cJSON* alternate_locations = cJSON_GetObjectItemCaseSensitive(json, "alternate_locations");
     cJSON *workable_download_servers = cJSON_GetObjectItemCaseSensitive(alternate_locations, "workable");
 
+    // the following section of code retrives the download server from the JSON response
+    /*
     if(cJSON_IsArray(workable_download_servers)) {
         cJSON *first_workable_server = cJSON_GetArrayItem(workable_download_servers, 0);
         if(first_workable_server != NULL) {
@@ -68,6 +70,10 @@ std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, c
             return gamesList;
         }
     }
+    */
+
+    // when not getting the server from the JSON, it must be done manually
+    gameDownloadURLBase = "https://archive.org/download/" + metadataPath;
 
     cJSON *fileName = NULL;
     cJSON_ArrayForEach(fileName, files)
@@ -79,7 +85,7 @@ std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, c
         {
             GameEntry game;
             game.name = gameName->valuestring;
-            game.downloadURL = gameDownloadURLBase + std::string("/") + UrlEncodeQuery(game.name); 
+            game.downloadURL = gameDownloadURLBase + "/" + UrlEncodeQuery(game.name); 
             game.fileFormat.assign(fileFormat->valuestring);
             game.metadataPath.assign(metadataPath); // where the game was found
 

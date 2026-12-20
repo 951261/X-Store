@@ -30,4 +30,7 @@ HttpResponseInfo HTTP_GET(
 int downloadFileHTTPS(const std::string URL, const std::string fileName, char *dataBuffer, unsigned long long *outputBufferSize, bool downloadIntoFile, void printFunction(const char *_format, ...),
                         std::map<std::string, std::string> headers = std::map<std::string, std::string>());
 
+int downloadFileHTTPSWithRedirects(const std::string URL, const std::string fileName, void printFunction(const char *_format, ...),
+                        std::map<std::string, std::string> headers);
+
 #endif

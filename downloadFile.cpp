@@ -1575,3 +1575,47 @@ downloadFailed:
 
     return httpStatus;
 }
+
+int downloadFileHTTPSWithRedirects(const std::string URL, const std::string fileName, void printFunction(const char *_format, ...),
+                        std::map<std::string, std::string> headers)
+{
+    const int UPDATE_MAX_REDIRECTS = 5;
+    const int UPDATE_URL_BUFFER_SIZE = 1024 * 10;
+
+    std::string tmpURL = URL;
+    int httpStatusCode = -1;
+
+    for (int redirectCount = 0; redirectCount <= UPDATE_MAX_REDIRECTS; redirectCount++)
+    {
+        char redirectURL[UPDATE_URL_BUFFER_SIZE];
+        unsigned long long redirectURLSize = sizeof(redirectURL);
+        redirectURL[0] = '\0';
+
+        httpStatusCode = downloadFileHTTPS(tmpURL, fileName, redirectURL, &redirectURLSize, true, printFunction, headers);
+        log_printf("Update download status code %d\n", httpStatusCode);
+
+        if (httpStatusCode == 200)
+            break;
+
+        if (httpStatusCode != 302)
+        {
+            log_printf("Error: download failed with HTTP status %d\n", httpStatusCode);
+            return httpStatusCode;
+        }
+
+        if (redirectURL[0] == '\0')
+        {
+            log_printf("Error: redirect URL was empty\n");
+            return httpStatusCode;
+        }
+
+        if (strncmp(redirectURL, "https://", strlen("https://")) != 0) {
+            log_printf("Error: unsupported redirect URL %s\n", redirectURL);
+            return httpStatusCode;
+        }
+
+        tmpURL.assign(redirectURL);
+    }
+
+    return httpStatusCode;
+}
