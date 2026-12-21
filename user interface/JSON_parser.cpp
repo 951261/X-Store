@@ -95,6 +95,19 @@ std::vector<GameEntry> parse_JSON_search_results(const char *JSON_text_buffer, c
                 continue;
             }
 
+            if(findStringIC(game.name, "Title Update") != true && metadataPath == "microsoft_xbox360_title-updates") {
+                // Need to add the string "(Title Update)" to the name
+
+                if(game.fileFormat == "ZIP") {
+                    const std::string endOfName = ".zip";
+                    game.name.replace(game.name.find(endOfName),endOfName.length()," (Title Update)" + endOfName);
+                } else if(game.fileFormat == "7Z") {
+                    const std::string endOfName = ".7z";
+                    game.name.replace(game.name.find(endOfName),endOfName.length()," (Title Update)" + endOfName);
+
+                }
+            }
+
             gamesList.push_back(game); // append the game data to the vector
         }
     }
