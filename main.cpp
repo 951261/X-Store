@@ -540,7 +540,17 @@ static int parseSettings(const char *setting, const char *settingsFileBuff, char
 	return EXIT_SUCCESS;
 }
 
+// convert up to n characters to lowercase
+void to_lowercasen(char *str, int n) {
+    for (int i = 0; str[i] != '\0' && i < n; i++) {
+        // Cast to unsigned char to prevent undefined behavior with negative char values
+        str[i] = tolower((unsigned char)str[i]);
+    }
+}
+
 void replace_substring(char *str, const char *old_sub, const char *new_sub) {
+	to_lowercasen(str, strlen("hdd"));
+	
     char *pos = strstr(str, old_sub);
     if (pos == NULL) {
         return; // Substring not found
