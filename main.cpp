@@ -883,7 +883,7 @@ int main()
 					debugFile.close();
 
 					ClearConsole();
-					dprintf("%s\n\n###END OF DEBUG FILE###\n", str_lastN(debugFileContents.str(), MAX_TEXT_LENGTH ).c_str());
+					dprintf("%s\n\n###END OF DEBUG FILE###\n", str_lastN(debugFileContents.str(), 3000 ).c_str());
 
 					goto exitFailed;
 				}
