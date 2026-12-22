@@ -88,7 +88,7 @@ Many thanks to all of the open source projects that made this possible, includin
 * Multi-select on the search screen (`X` to mark/unmark, `Y` to queue all marked) implemented by [bvlxtelli](https://github.com/bvlxtelli)
 
 ## Licences
-All external code used in this repo (e.g. XboxTLS, cJSON, etc...) retains it's original licence. All modifications of MIT licensed code is distributed under the GNU AGPL v3 license. All original code in this repo is licensed under the GNU AGPL v3. 
+All external code used in this repo (e.g. XboxTLS, cJSON, etc...) retains it's original licence. All modifications of MIT licensed code is distributed under the GNU AGPL v3 license. All original code in this repo is licensed under the GNU AGPL v3. In otherwords, if it is code I wrote (in this repo), it is licensed under GNU AGPL v3. 
 
 ## Disclaimers
 
