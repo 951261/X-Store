@@ -78,14 +78,17 @@ You must first [create a free Internet Archive account](https://archive.org/sign
 
 Many thanks to all of the open source projects that made this possible, including:
 
-* [XboxTLS](https://github.com/JakobRangel/XboxTLS) by JakobRangel, for encrypted HTTPS communication
+* [XboxTLS](https://github.com/JakobRangel/XboxTLS) by JakobRangel, for encrypted HTTPS communication (MIT Licence)
 * [Simple 360 Nand Flasher](https://github.com/Swizzy/XDK_Projects) by Swizzy, to use as a base project to work from, as well as providing a simple, easy to use interface to output console style text to the screen
-* [extract-xiso](https://github.com/XboxDev/extract-xiso) by XboxDev, modified to extract ISO files directly on the Xbox itself
-* [LZMA SDK](https://www.7-zip.org/sdk.html), to decompress LZMA and LZMA 2 compressed 7z files
-* [miniz](https://github.com/richgel999/miniz) to decompress the update data
-* [cJSON](https://github.com/DaveGamble/cJSON) to parse the JSON data required to update the program
+* [extract-xiso](https://github.com/XboxDev/extract-xiso) by XboxDev, modified to extract ISO files directly on the Xbox itself (custom licence)
+* [LZMA SDK](https://www.7-zip.org/sdk.html), to decompress LZMA and LZMA 2 compressed 7z files (public domain)
+* [miniz](https://github.com/richgel999/miniz) to decompress the update data (MIT Licence)
+* [cJSON](https://github.com/DaveGamble/cJSON) to parse the JSON data required to update the program (MIT Licence)
 * [Internet Archive](https://archive.org/), without which this entire project would not have been possible
 * Multi-select on the search screen (`X` to mark/unmark, `Y` to queue all marked) implemented by [bvlxtelli](https://github.com/bvlxtelli)
+
+## Licences
+All external code used in this repo (e.g. XboxTLS, cJSON, etc...) retains it's original licence. All modifications of MIT licensed code is distributed under the GNU AGPL v3 license. All original code in this repo is licensed under the GNU AGPL v3. 
 
 ## Disclaimers
 
